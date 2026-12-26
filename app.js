@@ -1108,7 +1108,6 @@ function renderHomeView(container) {
       </div>
       <div class="home-hero-actions">
         <button type="button" class="btn btn-sm" id="homePullTapDeckBtn">Pull TapDeck</button>
-        <button type="button" class="btn btn-primary btn-sm" id="homeNewTaskBtn">+&nbsp;New Task</button>
       </div>
     </div>
 
@@ -1310,7 +1309,6 @@ function renderHomeView(container) {
   });
 
   container.querySelector('#homePullTapDeckBtn')?.addEventListener('click', () => openTapDeckPullModal());
-  container.querySelector('#homeNewTaskBtn')?.addEventListener('click', () => openTaskModal(null));
   container.querySelector('#homeNewChatBtn')?.addEventListener('click', () => openChatEditorModal(null));
 
   container.querySelector('#homeQuickAddForm')?.addEventListener('submit', async (e) => {
@@ -5677,7 +5675,9 @@ function wireGlobalEvents() {
     openSettingsModal('github');
   });
   document.getElementById('syncStatusPill').addEventListener('click', () => openSettingsModal('github'));
-  document.getElementById('globalNewTaskBtn').addEventListener('click', () => openTaskModal(null));
+  document.querySelectorAll('[data-quick-create]').forEach((btn) => {
+    btn.addEventListener('click', () => openQuickCaptureModal({ mode: btn.dataset.quickCreate }));
+  });
   document.getElementById('mobileFabNewTaskBtn')?.addEventListener('click', () => openTaskModal(null));
   document.getElementById('refreshAllBtn').addEventListener('click', () => {
     toast('Refreshing GitHub data...');

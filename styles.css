@@ -508,6 +508,36 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 }
 .sync-pill:active { transform: scale(0.97); }
 
+.topbar-create-group {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-card);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.topbar-create-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 10px;
+  min-height: 30px;
+  border: none;
+  border-left: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+.topbar-create-btn:first-child { border-left: none; padding-left: 12px; }
+.topbar-create-btn:last-child { padding-right: 12px; }
+.topbar-create-btn:active { background: var(--accent-bg); color: var(--accent); }
+
 /* Workspace Body & Right Panel */
 .workspace-body {
   flex: 1;
@@ -2543,6 +2573,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   .nav-item.accent-soft:hover { background: var(--accent-bg); }
   .pinned-item:hover { background: rgba(255, 255, 255, 0.05); color: var(--text-primary); }
   .sync-pill:hover { border-color: var(--border-strong); color: var(--text-primary); }
+  .topbar-create-btn:hover { background: var(--bg-card-hover); color: var(--text-primary); }
   .btn:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
   .btn-primary:hover { background: var(--btn-primary-hover); border-color: transparent; }
   .btn-ghost:hover { background: rgba(255, 255, 255, 0.06); color: var(--text-primary); border-color: var(--border-hairline); }
