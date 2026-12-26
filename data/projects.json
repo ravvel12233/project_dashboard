@@ -3,14 +3,14 @@
   "githubUsername": "ravvel12233",
   "hubRepo": "project_dashboard",
   "defaultBranch": "main",
-  "updatedAt": 1798318191236,
+  "updatedAt": 1798318196918,
   "projects": [
     {
       "id": "project_dashboard",
       "name": "project_dashboard",
       "title": "Project Dashboard (Work Hub)",
       "repo": "ravvel12233/project_dashboard",
-      "status": "active",
+      "status": "in_progress",
       "pinned": true,
       "category": "work",
       "language": "JavaScript",
