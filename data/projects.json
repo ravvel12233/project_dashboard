@@ -3,7 +3,7 @@
   "githubUsername": "ravvel12233",
   "hubRepo": "project_dashboard",
   "defaultBranch": "main",
-  "updatedAt": 1766764800000,
+  "updatedAt": 1798311128321,
   "projects": [
     {
       "id": "project_dashboard",
@@ -16,7 +16,11 @@
       "language": "JavaScript",
       "liveUrl": "https://ravvel12233.github.io/project_dashboard/",
       "notes": "100% GitHub-powered work-only hub for repositories, work tasks, and AI code conversations.",
-      "tags": ["github-pages", "pwa", "hub"]
+      "tags": [
+        "github-pages",
+        "pwa",
+        "hub"
+      ]
     },
     {
       "id": "tapdeck-mobile",
@@ -24,12 +28,15 @@
       "title": "TapDeck Mobile",
       "repo": "ravvel12233/tapdeck-mobile",
       "status": "active",
-      "pinned": true,
-      "category": "mobile",
+      "pinned": false,
+      "category": "work",
       "language": "TypeScript",
       "liveUrl": "https://tapdeck.tapdeck-os.workers.dev",
       "notes": "Personal Life OS (Expo SDK 58). Untouched code — pulls work notes via Supabase 'Project Dashboard' Space.",
-      "tags": ["expo", "react-native"]
+      "tags": [
+        "expo",
+        "react-native"
+      ]
     }
   ]
 }
