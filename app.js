@@ -103,6 +103,8 @@ const state = {
     layout: loadUiPrefs().taskLayout || 'list', // 'list' | 'cards' | 'table' | 'board'
     tableSortStack: [], // [{ col, dir: 'asc'|'desc' }] — index 0 is last double-clicked column (primary)
     folderTableSortStack: [], // same multi-column stack for outer Folders table
+    tableFilters: {}, // { [col]: { op, val } } for Task table column filters
+    folderTableFilters: {}, // { [col]: { op, val } } for Project Folders table column filters
     collapsedGroups: new Set(),
     openMenu: null, // 'status' | 'type' | 'project' | 'group' | 'view' | null
     projectSearch: '',
@@ -1075,23 +1077,418 @@ function pushSortColumn(stack, col) {
   return [{ col, dir: 'asc' }, ...rest];
 }
 
+// ============================================================================
+// Type-Aware Table Sorting & Per-Column Filtering Engine
+// ============================================================================
+const COLUMN_FILTER_OPS = {
+  text: [
+    { id: 'contains', sym: '⊃', label: '⊃ Includes' },
+    { id: 'starts_with', sym: 'A*', label: 'A* Starts with' },
+    { id: 'ends_with', sym: '*Z', label: '*Z Ends with' },
+    { id: 'equals', sym: '=', label: '= Equals' },
+    { id: 'not_equals', sym: '≠', label: '≠ Not equal' },
+    { id: 'not_contains', sym: '⊅', label: '⊅ Does not include' },
+    { id: 'empty', sym: '∅', label: '∅ Is empty' },
+    { id: 'not_empty', sym: '•', label: '• Is not empty' },
+  ],
+  number: [
+    { id: 'eq', sym: '=', label: '= Equals' },
+    { id: 'neq', sym: '≠', label: '≠ Not equal' },
+    { id: 'gt', sym: '>', label: '> Bigger than' },
+    { id: 'gte', sym: '≥', label: '≥ Bigger or equal' },
+    { id: 'lt', sym: '<', label: '< Smaller than' },
+    { id: 'lte', sym: '≤', label: '≤ Smaller or equal' },
+    { id: 'between', sym: '↔', label: '↔ Between (a-b)' },
+  ],
+  date: [
+    { id: 'contains', sym: '⊃', label: '⊃ Matches' },
+    { id: 'on', sym: '=', label: '= On date' },
+    { id: 'before', sym: '<', label: '< Before date' },
+    { id: 'on_or_before', sym: '≤', label: '≤ On or before' },
+    { id: 'after', sym: '>', label: '> After date' },
+    { id: 'on_or_after', sym: '≥', label: '≥ On or after' },
+    { id: 'between', sym: '↔', label: '↔ Range (a..b)' },
+    { id: 'empty', sym: '∅', label: '∅ No date' },
+    { id: 'not_empty', sym: '•', label: '• Has date' },
+  ],
+  enum: [
+    { id: 'contains', sym: '⊃', label: '⊃ Includes' },
+    { id: 'equals', sym: '=', label: '= Equals' },
+    { id: 'not_equals', sym: '≠', label: '≠ Not equal' },
+    { id: 'starts_with', sym: 'A*', label: 'A* Starts with' },
+    { id: 'gt', sym: '>', label: '> Higher than' },
+    { id: 'gte', sym: '≥', label: '≥ At least' },
+    { id: 'lt', sym: '<', label: '< Lower than' },
+    { id: 'lte', sym: '≤', label: '≤ At most' },
+  ],
+  tags: [
+    { id: 'contains', sym: '⊃', label: '⊃ Includes' },
+    { id: 'has_tag', sym: '#', label: '# Exact tag' },
+    { id: 'starts_with', sym: 'A*', label: 'A* Tag starts with' },
+    { id: 'ends_with', sym: '*Z', label: '*Z Tag ends with' },
+    { id: 'not_contains', sym: '⊅', label: '⊅ Excludes' },
+    { id: 'count_gt', sym: '#>', label: '#> More tags than' },
+    { id: 'count_lt', sym: '#<', label: '#< Fewer tags than' },
+    { id: 'empty', sym: '∅', label: '∅ No tags' },
+    { id: 'not_empty', sym: '•', label: '• Has tags' },
+  ],
+  boolean: [
+    { id: 'match', sym: '?', label: '? Match (yes/no)' },
+    { id: 'is_true', sym: '✓', label: '✓ Done (True)' },
+    { id: 'is_false', sym: '☐', label: '☐ Open (False)' },
+  ],
+};
+
+const UNARY_FILTER_OPS = new Set(['empty', 'not_empty', 'is_true', 'is_false']);
+
+const ENUM_META = {
+  priority: {
+    ranks: { none: 0, low: 1, medium: 2, high: 3 },
+    aliases: { none: 0, n: 0, 0: 0, low: 1, l: 1, 1: 1, medium: 2, med: 2, m: 2, 2: 2, high: 3, hi: 3, h: 3, 3: 3 },
+  },
+  taskStatus: {
+    ranks: { todo: 0, in_progress: 1, idea: 2, hold: 3, closed: 4 },
+    aliases: {
+      todo: 0, 'to do': 0, open: 0, 0: 0,
+      in_progress: 1, 'in progress': 1, progress: 1, prog: 1, 1: 1,
+      idea: 2, ideas: 2, 2: 2,
+      hold: 3, paused: 3, 3: 3,
+      closed: 4, done: 4, 4: 4,
+    },
+  },
+  projectState: {
+    ranks: { active: 0, in_progress: 1, planning: 2, hold: 3, closed: 4 },
+    aliases: {
+      active: 0, open: 0, todo: 0, 'to do': 0, 0: 0,
+      in_progress: 1, 'in progress': 1, progress: 1, prog: 1, 1: 1,
+      planning: 2, plan: 2, idea: 2, ideas: 2, 2: 2,
+      hold: 3, paused: 3, 3: 3,
+      closed: 4, done: 4, 4: 4,
+    },
+  },
+};
+
+const TASK_TABLE_COLUMNS = [
+  { key: 'done', label: '✓', sortLabel: 'Done', type: 'boolean', placeholder: 'y/n', compact: true, thStyle: 'width:94px;' },
+  { key: 'title', label: 'Task', sortLabel: 'Task', type: 'text', placeholder: 'Filter task...' },
+  { key: 'project', label: 'Project', sortLabel: 'Project', type: 'text', placeholder: 'Filter...' },
+  { key: 'status', label: 'Status', sortLabel: 'Status', type: 'enum', enumKind: 'taskStatus', placeholder: 'Status...' },
+  { key: 'priority', label: 'Priority', sortLabel: 'Priority', type: 'enum', enumKind: 'priority', placeholder: 'low/high...' },
+  { key: 'due', label: 'Due', sortLabel: 'Due', type: 'date', placeholder: 'YYYY-MM-DD' },
+  { key: 'tags', label: 'Tags', sortLabel: 'Tags', type: 'tags', placeholder: '#tag...' },
+];
+
+const FOLDER_TABLE_COLUMNS = [
+  { key: 'label', label: 'Project', sortLabel: 'Project', type: 'text', placeholder: 'Filter project...' },
+  { key: 'state', label: 'State', sortLabel: 'State', type: 'enum', enumKind: 'projectState', placeholder: 'State...' },
+  { key: 'progress', label: 'Progress', sortLabel: 'Progress', type: 'number', placeholder: '0-100', compact: true },
+  { key: 'open', label: 'Open', sortLabel: 'Open', type: 'number', placeholder: 'num', compact: true },
+  { key: 'done', label: 'Done', sortLabel: 'Done', type: 'number', placeholder: 'num', compact: true },
+  { key: 'high', label: 'High', sortLabel: 'High', type: 'number', placeholder: 'num', compact: true },
+  { key: 'due', label: 'Next Due', sortLabel: 'Next Due', type: 'date', placeholder: 'YYYY-MM-DD' },
+  { key: 'tags', label: 'Top Tags', sortLabel: 'Top Tags', type: 'tags', placeholder: '#tag...' },
+];
+
+function getDefaultFilterOp(type) {
+  return (COLUMN_FILTER_OPS[type] && COLUMN_FILTER_OPS[type][0]?.id) || 'contains';
+}
+
+function getFilterStateEntry(filtersMap, colDef) {
+  const saved = (filtersMap && filtersMap[colDef.key]) || {};
+  return {
+    op: saved.op || getDefaultFilterOp(colDef.type),
+    val: saved.val ?? '',
+  };
+}
+
+function isColumnFilterActive(entry) {
+  if (!entry) return false;
+  if (UNARY_FILTER_OPS.has(entry.op)) return true;
+  return String(entry.val || '').trim() !== '';
+}
+
+function countActiveColumnFilters(filtersMap, columns) {
+  let count = 0;
+  for (const col of columns) {
+    if (isColumnFilterActive(getFilterStateEntry(filtersMap, col))) count += 1;
+  }
+  return count;
+}
+
+function normalizeDateToken(str) {
+  const clean = String(str || '').trim().toLowerCase();
+  if (!clean) return '';
+  const now = new Date();
+  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  if (clean === 'today') return fmt(now);
+  if (clean === 'tomorrow') {
+    const d = new Date(now);
+    d.setDate(d.getDate() + 1);
+    return fmt(d);
+  }
+  if (clean === 'yesterday') {
+    const d = new Date(now);
+    d.setDate(d.getDate() - 1);
+    return fmt(d);
+  }
+  return clean;
+}
+
+function resolveEnumQueryRank(query, enumKind) {
+  const meta = ENUM_META[enumKind];
+  if (!meta) return null;
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return null;
+  if (Object.prototype.hasOwnProperty.call(meta.aliases, q)) return meta.aliases[q];
+  for (const [alias, rank] of Object.entries(meta.aliases)) {
+    if (alias.startsWith(q)) return rank;
+  }
+  return null;
+}
+
+function matchColumnFilter(rawVal, colDef, entry) {
+  if (!isColumnFilterActive(entry)) return true;
+  const { op, val } = entry;
+  const qRaw = String(val || '').trim();
+  const qLower = qRaw.toLowerCase();
+
+  if (colDef.type === 'boolean') {
+    const boolVal = Boolean(rawVal);
+    if (op === 'is_true') return boolVal === true;
+    if (op === 'is_false') return boolVal === false;
+    if (!qLower) return true;
+    if (['1', 'y', 'yes', 't', 'true', 'done', 'checked', '✓'].some((k) => k === qLower || (qLower.length >= 2 && k.startsWith(qLower)))) {
+      return boolVal === true;
+    }
+    if (['0', 'n', 'no', 'f', 'false', 'open', 'todo', 'unchecked'].some((k) => k === qLower || (qLower.length >= 2 && k.startsWith(qLower)))) {
+      return boolVal === false;
+    }
+    return (boolVal ? 'done true yes' : 'open false no').includes(qLower);
+  }
+
+  if (colDef.type === 'number') {
+    const num = Number(rawVal);
+    if (!Number.isFinite(num)) return false;
+    const cleaned = qRaw.replace(/[%,\s]+/g, '');
+    if (op === 'between') {
+      const normalizedRange = qRaw
+        .replace(/[%,]+/g, ' ')
+        .replace(/(\d)\s*[-–—]\s*(?=-?\d)/g, '$1 ')
+        .replace(/\.\.|\bto\b/gi, ' ');
+      const nums = (normalizedRange.match(/-?\d+(?:\.\d+)?/g) || []).map(Number).filter(Number.isFinite);
+      if (!nums.length) return false;
+      if (nums.length === 1) return num >= nums[0];
+      const lo = Math.min(nums[0], nums[1]);
+      const hi = Math.max(nums[0], nums[1]);
+      return num >= lo && num <= hi;
+    }
+    const target = Number(cleaned);
+    if (!Number.isFinite(target)) return false;
+    if (op === 'eq') return num === target;
+    if (op === 'neq') return num !== target;
+    if (op === 'gt') return num > target;
+    if (op === 'gte') return num >= target;
+    if (op === 'lt') return num < target;
+    if (op === 'lte') return num <= target;
+    return true;
+  }
+
+  if (colDef.type === 'date') {
+    const dateKey = String(rawVal?.dateKey || '').trim().slice(0, 10);
+    const display = String(rawVal?.display || dateKey).trim().toLowerCase();
+    if (op === 'empty') return !dateKey;
+    if (op === 'not_empty') return Boolean(dateKey);
+    if (op === 'contains') return display.includes(qLower);
+    if (!dateKey) return false;
+    if (op === 'between') {
+      const parts = qRaw.split(/\s*(?:\.\.|,|\bto\b|\s+)\s*/i).map(normalizeDateToken).filter(Boolean);
+      if (!parts.length) return false;
+      if (parts.length === 1) return dateKey >= parts[0];
+      const [a, b] = parts[0] <= parts[1] ? [parts[0], parts[1]] : [parts[1], parts[0]];
+      const hiBound = b.length < 10 ? `${b}\uffff` : b;
+      return dateKey >= a && dateKey <= hiBound;
+    }
+    const target = normalizeDateToken(qRaw);
+    if (!target) return true;
+    const isPartial = target.length < 10;
+    if (op === 'on') return isPartial ? dateKey.startsWith(target) : dateKey === target;
+    if (op === 'before') return dateKey < target;
+    if (op === 'on_or_before') return isPartial ? dateKey <= `${target}\uffff` : dateKey <= target;
+    if (op === 'after') return isPartial ? dateKey > `${target}\uffff` : dateKey > target;
+    if (op === 'on_or_after') return dateKey >= target;
+    return true;
+  }
+
+  if (colDef.type === 'enum') {
+    const keyL = String(rawVal?.key || '').toLowerCase();
+    const labelL = String(rawVal?.label || '').toLowerCase();
+    if (op === 'contains') return labelL.includes(qLower) || keyL.includes(qLower);
+    if (op === 'equals') return labelL === qLower || keyL === qLower;
+    if (op === 'not_equals') return labelL !== qLower && keyL !== qLower;
+    if (op === 'starts_with') return labelL.startsWith(qLower) || keyL.startsWith(qLower);
+    if (['gt', 'gte', 'lt', 'lte'].includes(op)) {
+      const meta = ENUM_META[colDef.enumKind];
+      const rowRank = meta ? meta.ranks[keyL] : null;
+      const qRank = resolveEnumQueryRank(qRaw, colDef.enumKind);
+      if (rowRank == null || qRank == null) return false;
+      if (op === 'gt') return rowRank > qRank;
+      if (op === 'gte') return rowRank >= qRank;
+      if (op === 'lt') return rowRank < qRank;
+      if (op === 'lte') return rowRank <= qRank;
+    }
+    return true;
+  }
+
+  if (colDef.type === 'tags') {
+    const list = (Array.isArray(rawVal) ? rawVal : []).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+    if (op === 'empty') return list.length === 0;
+    if (op === 'not_empty') return list.length > 0;
+    const qTag = qLower.replace(/^#+/, '');
+    if (op === 'contains') return list.some((tg) => tg.includes(qTag)) || list.join(' ').includes(qTag);
+    if (op === 'has_tag') return list.some((tg) => tg === qTag);
+    if (op === 'starts_with') return list.some((tg) => tg.startsWith(qTag));
+    if (op === 'ends_with') return list.some((tg) => tg.endsWith(qTag));
+    if (op === 'not_contains') return !list.some((tg) => tg.includes(qTag));
+    if (op === 'count_gt') {
+      const n = Number(qTag);
+      return Number.isFinite(n) && list.length > n;
+    }
+    if (op === 'count_lt') {
+      const n = Number(qTag);
+      return Number.isFinite(n) && list.length < n;
+    }
+    return true;
+  }
+
+  // Default: text
+  const str = String(rawVal ?? '').trim();
+  const strL = str.toLowerCase();
+  if (op === 'empty') return str.length === 0;
+  if (op === 'not_empty') return str.length > 0;
+  if (op === 'contains') return strL.includes(qLower);
+  if (op === 'not_contains') return !strL.includes(qLower);
+  if (op === 'starts_with') return strL.startsWith(qLower);
+  if (op === 'ends_with') return strL.endsWith(qLower);
+  if (op === 'equals') return strL === qLower;
+  if (op === 'not_equals') return strL !== qLower;
+  return true;
+}
+
+function getTaskColumnRawValue(t, colKey) {
+  if (colKey === 'done') return Boolean(t.done);
+  if (colKey === 'title') return String(t.title || '');
+  if (colKey === 'project') return String(t.projectId || '');
+  if (colKey === 'status') {
+    const stKey = getTaskStatusKey(t);
+    return { key: stKey, label: getTaskStatusLabel(stKey) };
+  }
+  if (colKey === 'priority') {
+    const p = String(t.priority || 'none').toLowerCase();
+    return { key: p, label: p };
+  }
+  if (colKey === 'due') return { dateKey: String(t.dateKey || ''), display: formatDue(t) };
+  if (colKey === 'tags') return Array.isArray(t.tags) ? t.tags : [];
+  return '';
+}
+
+function getFolderColumnRawValue(s, colKey) {
+  if (colKey === 'label') return String(s.label || '');
+  if (colKey === 'state') return { key: s.stateKey, label: s.stateLabel };
+  if (colKey === 'progress') return Number(s.completionPct) || 0;
+  if (colKey === 'open') return Number(s.openCount) || 0;
+  if (colKey === 'done') return Number(s.doneCount) || 0;
+  if (colKey === 'high') return Number(s.highCount) || 0;
+  if (colKey === 'due') return { dateKey: String(s.nextDue || ''), display: String(s.nextDue || '') };
+  if (colKey === 'tags') return Array.isArray(s.topTags) ? s.topTags : [];
+  return '';
+}
+
+function applyTaskColumnFilters(items) {
+  const filters = state.taskFilter.tableFilters || {};
+  const activeCols = TASK_TABLE_COLUMNS.filter((c) => isColumnFilterActive(getFilterStateEntry(filters, c)));
+  if (!activeCols.length) return items;
+  return items.filter((t) =>
+    activeCols.every((c) => matchColumnFilter(getTaskColumnRawValue(t, c.key), c, getFilterStateEntry(filters, c)))
+  );
+}
+
+function applyFolderColumnFilters(statsList) {
+  const filters = state.taskFilter.folderTableFilters || {};
+  const activeCols = FOLDER_TABLE_COLUMNS.filter((c) => isColumnFilterActive(getFilterStateEntry(filters, c)));
+  if (!activeCols.length) return statsList;
+  return statsList.filter((s) =>
+    activeCols.every((c) => matchColumnFilter(getFolderColumnRawValue(s, c.key), c, getFilterStateEntry(filters, c)))
+  );
+}
+
+function renderColumnFilterRowHtml(columns, filtersMap, kind) {
+  return `
+    <tr class="table-filter-row">
+      ${columns
+        .map((col) => {
+          const entry = getFilterStateEntry(filtersMap, col);
+          const ops = COLUMN_FILTER_OPS[col.type] || COLUMN_FILTER_OPS.text;
+          const active = isColumnFilterActive(entry);
+          const isUnary = UNARY_FILTER_OPS.has(entry.op);
+          const selectedOpObj = ops.find((o) => o.id === entry.op) || ops[0];
+          return `
+            <th>
+              <div class="col-filter-box ${col.compact ? 'compact' : ''} ${active ? 'active' : ''}" data-filter-box="${escapeHtml(kind)}:${escapeHtml(col.key)}">
+                <input
+                  type="text"
+                  class="col-filter-input"
+                  data-col-filter-input="${escapeHtml(col.key)}"
+                  data-filter-kind="${escapeHtml(kind)}"
+                  value="${escapeHtml(entry.val)}"
+                  placeholder="${escapeHtml(isUnary ? selectedOpObj.label : col.placeholder)}"
+                  aria-label="Filter ${escapeHtml(col.sortLabel)}"
+                  ${isUnary ? 'disabled' : ''}
+                />
+                <span class="col-filter-op-wrap" title="Filter type (${escapeHtml(col.type)}): ${escapeHtml(selectedOpObj.label)}">
+                  <span class="col-filter-op-badge" aria-hidden="true">${escapeHtml(selectedOpObj.sym || '⊃')}</span>
+                  <select
+                    class="col-filter-op"
+                    data-col-filter-op="${escapeHtml(col.key)}"
+                    data-filter-kind="${escapeHtml(kind)}"
+                    title="Filter type (${escapeHtml(col.type)}): ${escapeHtml(selectedOpObj.label)}"
+                    aria-label="${escapeHtml(col.sortLabel)} filter type"
+                  >
+                    ${ops
+                      .map(
+                        (o) =>
+                          `<option value="${escapeHtml(o.id)}" ${o.id === entry.op ? 'selected' : ''}>${escapeHtml(o.label)}</option>`
+                      )
+                      .join('')}
+                  </select>
+                </span>
+              </div>
+            </th>`;
+        })
+        .join('')}
+      <th></th>
+    </tr>
+  `;
+}
+
 function compareTasksByCol(a, b, col) {
   if (col === 'done') return (a.done ? 1 : 0) - (b.done ? 1 : 0);
-  if (col === 'title') return String(a.title || '').localeCompare(String(b.title || ''), undefined, { sensitivity: 'base' });
+  if (col === 'title') {
+    return String(a.title || '').localeCompare(String(b.title || ''), undefined, { numeric: true, sensitivity: 'base' });
+  }
   if (col === 'project') {
     const pa = String(a.projectId || '').trim();
     const pb = String(b.projectId || '').trim();
     if (!pa && pb) return 1;
     if (pa && !pb) return -1;
-    return pa.localeCompare(pb, undefined, { sensitivity: 'base' });
+    return pa.localeCompare(pb, undefined, { numeric: true, sensitivity: 'base' });
   }
   if (col === 'status') {
-    const order = { todo: 0, in_progress: 1, idea: 2, hold: 3, closed: 4 };
+    const order = ENUM_META.taskStatus.ranks;
     return (order[getTaskStatusKey(a)] ?? 9) - (order[getTaskStatusKey(b)] ?? 9);
   }
   if (col === 'priority') {
-    const order = { high: 0, medium: 1, low: 2, none: 3 };
-    return (order[a.priority] ?? 3) - (order[b.priority] ?? 3);
+    const order = ENUM_META.priority.ranks;
+    return (order[String(a.priority || 'none').toLowerCase()] ?? 0) - (order[String(b.priority || 'none').toLowerCase()] ?? 0);
   }
   if (col === 'due') {
     const da = a.dateKey ? `${a.dateKey}T${String(Math.floor(Number(a.dueHour ?? 23))).padStart(2, '0')}:${String(Math.round(((Number(a.dueHour ?? 23) % 1) * 60))).padStart(2, '0')}` : '';
@@ -1101,36 +1498,36 @@ function compareTasksByCol(a, b, col) {
     return da.localeCompare(db);
   }
   if (col === 'tags') {
-    const ta = (a.tags || []).join(', ').toLowerCase();
-    const tb = (b.tags || []).join(', ').toLowerCase();
+    const ta = [...(a.tags || [])].map((x) => String(x).toLowerCase()).sort().join(', ');
+    const tb = [...(b.tags || [])].map((x) => String(x).toLowerCase()).sort().join(', ');
     if (!ta && tb) return 1;
     if (ta && !tb) return -1;
-    return ta.localeCompare(tb);
+    return ta.localeCompare(tb, undefined, { numeric: true, sensitivity: 'base' });
   }
   return 0;
 }
 
 function compareFoldersByCol(a, b, col) {
-  if (col === 'label') return a.label.localeCompare(b.label, undefined, { sensitivity: 'base' });
+  if (col === 'label') return a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' });
   if (col === 'state') {
-    const order = { active: 0, in_progress: 1, planning: 2, hold: 3, closed: 4 };
+    const order = ENUM_META.projectState.ranks;
     return (order[a.stateKey] ?? 9) - (order[b.stateKey] ?? 9);
   }
-  if (col === 'progress') return a.completionPct - b.completionPct;
-  if (col === 'open') return a.openCount - b.openCount;
-  if (col === 'done') return a.doneCount - b.doneCount;
-  if (col === 'high') return a.highCount - b.highCount;
+  if (col === 'progress') return (Number(a.completionPct) || 0) - (Number(b.completionPct) || 0);
+  if (col === 'open') return (Number(a.openCount) || 0) - (Number(b.openCount) || 0);
+  if (col === 'done') return (Number(a.doneCount) || 0) - (Number(b.doneCount) || 0);
+  if (col === 'high') return (Number(a.highCount) || 0) - (Number(b.highCount) || 0);
   if (col === 'due') {
     if (!a.nextDue && b.nextDue) return 1;
     if (a.nextDue && !b.nextDue) return -1;
     return a.nextDue.localeCompare(b.nextDue);
   }
   if (col === 'tags') {
-    const ta = a.topTags.join(', ').toLowerCase();
-    const tb = b.topTags.join(', ').toLowerCase();
+    const ta = [...(a.topTags || [])].map((x) => String(x).toLowerCase()).sort().join(', ');
+    const tb = [...(b.topTags || [])].map((x) => String(x).toLowerCase()).sort().join(', ');
     if (!ta && tb) return 1;
     if (ta && !tb) return -1;
-    return ta.localeCompare(tb);
+    return ta.localeCompare(tb, undefined, { numeric: true, sensitivity: 'base' });
   }
   return 0;
 }
@@ -1146,24 +1543,44 @@ function sortWithStack(items, stack, comparator) {
   });
 }
 
-function renderSortableTh(col, label, stack, attrName = 'data-sort-col', extraStyle = '') {
+function renderSortableTh(col, label, stack, attrName = 'data-sort-col', extraStyle = '', colType = '') {
   const idx = stack.findIndex((s) => s.col === col);
   const active = idx >= 0;
   const arrow = active ? (stack[idx].dir === 'asc' ? '↑' : '↓') : '';
   const rankBadge = active
     ? `<span class="sort-rank-badge ${idx > 0 ? 'secondary' : ''}">${arrow}${idx + 1}</span>`
     : '';
-  return `<th class="sortable-th ${active ? 'is-sorted' : ''}" ${attrName}="${escapeHtml(col)}" title="Double-click to sort by ${escapeHtml(label)}"${extraStyle ? ` style="${extraStyle}"` : ''}>${escapeHtml(label)}${rankBadge}</th>`;
+  const typeHint = colType ? ` (${colType})` : '';
+  return `<th class="sortable-th ${active ? 'is-sorted' : ''}" ${attrName}="${escapeHtml(col)}" title="Double-click to sort by ${escapeHtml(label)}${typeHint}"${extraStyle ? ` style="${extraStyle}"` : ''}>${escapeHtml(label)}${rankBadge}</th>`;
 }
 
-function renderSortStatusStrip(stack, labelsMap, clearBtnId) {
-  if (!stack.length) {
-    return `<div class="table-sort-bar"><span>Tip: Double-click any column header to sort (multi-column order: last clicked → previous).</span></div>`;
+function renderTableStatusStripInner(stack, columns, activeFilterCount, kind) {
+  const labelsMap = Object.fromEntries(columns.map((c) => [c.key, c.sortLabel || c.label]));
+  const parts = [];
+  if (stack.length) {
+    const summary = stack
+      .map((s, i) => `<strong>${i + 1}. ${escapeHtml(labelsMap[s.col] || s.col)} ${s.dir === 'asc' ? '↑' : '↓'}</strong>`)
+      .join(' → ');
+    parts.push(`Sorted by: ${summary}`);
   }
-  const summary = stack
-    .map((s, i) => `<strong>${i + 1}. ${escapeHtml(labelsMap[s.col] || s.col)} ${s.dir === 'asc' ? '↑' : '↓'}</strong>`)
-    .join(' → ');
-  return `<div class="table-sort-bar"><span>Sorted by: ${summary}</span><button type="button" class="btn btn-ghost btn-xs" id="${clearBtnId}">Reset sort</button></div>`;
+  if (activeFilterCount > 0) {
+    parts.push(`<strong>${activeFilterCount} column filter${activeFilterCount === 1 ? '' : 's'} active</strong>`);
+  }
+  const textHtml = parts.length
+    ? parts.join(' · ')
+    : 'Tip: Double-click any column header to sort · Type under any header to filter.';
+  const buttons = [];
+  if (activeFilterCount > 0) {
+    buttons.push(`<button type="button" class="btn btn-ghost btn-xs" data-clear-filters="${escapeHtml(kind)}">Reset filters</button>`);
+  }
+  if (stack.length > 0) {
+    buttons.push(`<button type="button" class="btn btn-ghost btn-xs" data-clear-sort="${escapeHtml(kind)}">Reset sort</button>`);
+  }
+  return `<span>${textHtml}</span>${buttons.length ? `<span class="table-bar-actions">${buttons.join('')}</span>` : ''}`;
+}
+
+function renderSortStatusStrip(stack, columns, activeFilterCount, kind) {
+  return `<div class="table-sort-bar" data-table-status="${escapeHtml(kind)}">${renderTableStatusStripInner(stack, columns, activeFilterCount, kind)}</div>`;
 }
 
 function renderTaskRowHtml(t) {
@@ -1258,70 +1675,75 @@ function renderTaskCardHtml(t) {
   `;
 }
 
-function renderTaskTableHtml(items) {
+function renderTaskTableRowsHtml(items) {
+  const stack = state.taskFilter.tableSortStack || [];
+  const filtered = applyTaskColumnFilters(items);
+  const sorted = sortWithStack(filtered, stack, compareTasksByCol);
+  if (!sorted.length) {
+    return `<tr><td colspan="${TASK_TABLE_COLUMNS.length + 1}" class="table-empty-cell">No tasks match the column filters.</td></tr>`;
+  }
+  return sorted
+    .map((t) => {
+      const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
+      const dueStr = formatDue(t);
+      const overdue = isOverdue(t);
+      const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
+      const stKey = getTaskStatusKey(t);
+      const pMeta = t.projectId ? getProjectStatusMeta(t.projectId) : null;
+      return `
+        <tr class="${t.done ? 'is-done' : ''}">
+          <td>
+            <button class="task-check ${t.done ? 'checked' : ''}" data-toggle-task="${escapeHtml(t.id)}" aria-label="Toggle done">${t.done ? '✓' : ''}</button>
+          </td>
+          <td class="task-body" data-edit-task="${escapeHtml(t.id)}">
+            <div class="task-title"${rtl}>${escapeHtml(t.title)}</div>
+          </td>
+          <td>${
+            t.projectId
+              ? `<span class="badge"><span class="lang-dot" style="background:${pMeta.color};width:6px;height:6px;"></span>${escapeHtml(t.projectId)}</span>`
+              : '<span style="color:var(--text-muted);">—</span>'
+          }</td>
+          <td><span class="badge state-${stKey === 'idea' ? 'ideas' : stKey}">${escapeHtml(getTaskStatusLabel(stKey))}</span></td>
+          <td><span style="display:inline-flex;align-items:center;gap:6px;text-transform:capitalize;color:var(--text-secondary);"><span class="prio-dot ${prioClass}"></span>${escapeHtml(t.priority || 'none')}</span></td>
+          <td>${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
+          <td>${(t.tags || []).length ? t.tags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
+          <td style="text-align:right;">
+            <div class="task-row-actions" style="justify-content:flex-end;opacity:1;">
+              <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck">↗</button>
+              <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit">✎</button>
+              <button class="icon-btn btn-xs danger-icon" data-delete-task="${escapeHtml(t.id)}" title="Delete">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="3 6 5 6 21 6"></polyline>
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                  <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+                </svg>
+              </button>
+            </div>
+          </td>
+        </tr>`;
+    })
+    .join('');
+}
+
+function renderTaskTableHtml(items, groupKey = 'all') {
   if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
   const stack = state.taskFilter.tableSortStack || [];
-  const sorted = sortWithStack(items, stack, compareTasksByCol);
-  const colLabels = { done: 'Done', title: 'Task', project: 'Project', status: 'Status', priority: 'Priority', due: 'Due', tags: 'Tags' };
+  const filters = state.taskFilter.tableFilters || {};
+  const activeCount = countActiveColumnFilters(filters, TASK_TABLE_COLUMNS);
 
   return `
-    ${renderSortStatusStrip(stack, colLabels, 'clearTaskSortBtn')}
+    ${renderSortStatusStrip(stack, TASK_TABLE_COLUMNS, activeCount, 'task')}
     <div class="task-table-wrap">
-      <table class="task-table">
+      <table class="task-table" data-table-kind="task">
         <thead>
           <tr>
-            ${renderSortableTh('done', '✓', stack, 'data-sort-col', 'width:38px;')}
-            ${renderSortableTh('title', 'Task', stack, 'data-sort-col')}
-            ${renderSortableTh('project', 'Project', stack, 'data-sort-col')}
-            ${renderSortableTh('status', 'Status', stack, 'data-sort-col')}
-            ${renderSortableTh('priority', 'Priority', stack, 'data-sort-col')}
-            ${renderSortableTh('due', 'Due', stack, 'data-sort-col')}
-            ${renderSortableTh('tags', 'Tags', stack, 'data-sort-col')}
+            ${TASK_TABLE_COLUMNS.map((c) => renderSortableTh(c.key, c.label, stack, 'data-sort-col', c.thStyle || '', c.type)).join('')}
             <th style="text-align:right;">Actions</th>
           </tr>
+          ${renderColumnFilterRowHtml(TASK_TABLE_COLUMNS, filters, 'task')}
         </thead>
-        <tbody>
-          ${sorted
-            .map((t) => {
-              const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
-              const dueStr = formatDue(t);
-              const overdue = isOverdue(t);
-              const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
-              const stKey = getTaskStatusKey(t);
-              const pMeta = t.projectId ? getProjectStatusMeta(t.projectId) : null;
-              return `
-                <tr class="${t.done ? 'is-done' : ''}">
-                  <td>
-                    <button class="task-check ${t.done ? 'checked' : ''}" data-toggle-task="${escapeHtml(t.id)}" aria-label="Toggle done">${t.done ? '✓' : ''}</button>
-                  </td>
-                  <td class="task-body" data-edit-task="${escapeHtml(t.id)}">
-                    <div class="task-title"${rtl}>${escapeHtml(t.title)}</div>
-                  </td>
-                  <td>${
-                    t.projectId
-                      ? `<span class="badge"><span class="lang-dot" style="background:${pMeta.color};width:6px;height:6px;"></span>${escapeHtml(t.projectId)}</span>`
-                      : '<span style="color:var(--text-muted);">—</span>'
-                  }</td>
-                  <td><span class="badge state-${stKey === 'idea' ? 'ideas' : stKey}">${escapeHtml(getTaskStatusLabel(stKey))}</span></td>
-                  <td><span style="display:inline-flex;align-items:center;gap:6px;text-transform:capitalize;color:var(--text-secondary);"><span class="prio-dot ${prioClass}"></span>${escapeHtml(t.priority || 'none')}</span></td>
-                  <td>${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
-                  <td>${(t.tags || []).length ? t.tags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
-                  <td style="text-align:right;">
-                    <div class="task-row-actions" style="justify-content:flex-end;opacity:1;">
-                      <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck">↗</button>
-                      <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit">✎</button>
-                      <button class="icon-btn btn-xs danger-icon" data-delete-task="${escapeHtml(t.id)}" title="Delete">
-                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-                          <polyline points="3 6 5 6 21 6"></polyline>
-                          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
-                          <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
-                        </svg>
-                      </button>
-                    </div>
-                  </td>
-                </tr>`;
-            })
-            .join('')}
+        <tbody data-task-tbody="${escapeHtml(groupKey)}">
+          ${renderTaskTableRowsHtml(items)}
         </tbody>
       </table>
     </div>
@@ -1376,13 +1798,13 @@ function buildTaskGroups(items, groupBy) {
   return cols;
 }
 
-function renderItemsInLayout(items, layout) {
+function renderItemsInLayout(items, layout, groupKey = 'all') {
   if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
   if (layout === 'cards') {
     return `<div class="task-cards-grid">${items.map(renderTaskCardHtml).join('')}</div>`;
   }
   if (layout === 'table') {
-    return renderTaskTableHtml(items);
+    return renderTaskTableHtml(items, groupKey);
   }
   return `<div class="task-list">${items.map(renderTaskRowHtml).join('')}</div>`;
 }
@@ -1570,6 +1992,41 @@ function renderFolderCardHtml(s, showBoardHint = false) {
   `;
 }
 
+function renderFolderTableRowsHtml(statsList) {
+  const fStack = state.taskFilter.folderTableSortStack || [];
+  const filteredStats = applyFolderColumnFilters(statsList);
+  const sortedStats = sortWithStack(filteredStats, fStack, compareFoldersByCol);
+  if (!sortedStats.length) {
+    return `<tr><td colspan="${FOLDER_TABLE_COLUMNS.length + 1}" class="table-empty-cell">No projects match the column filters.</td></tr>`;
+  }
+  return sortedStats
+    .map(
+      (s) => `
+    <tr class="folder-table-row" data-open-folder="${escapeHtml(s.label)}">
+      <td>
+        <span style="display:inline-flex;align-items:center;gap:8px;font-weight:620;color:var(--text-primary);">
+          <span class="lang-dot" style="background:${s.color}" title="Status: ${escapeHtml(s.stateLabel)}"></span>
+          <span>${escapeHtml(s.label)}</span>
+        </span>
+      </td>
+      <td><span class="badge ${s.badgeClass}">${escapeHtml(s.stateLabel)}</span></td>
+      <td>
+        <div class="proj-progress-wrap" style="min-width:120px;">
+          <div class="proj-progress-track"><div class="proj-progress-fill" style="width:${s.completionPct}%"></div></div>
+          <span class="proj-progress-pct">${s.completionPct}%</span>
+        </div>
+      </td>
+      <td style="font-family:var(--font-mono);">${s.openCount}</td>
+      <td style="font-family:var(--font-mono);color:var(--text-secondary);">${s.doneCount}</td>
+      <td>${s.highCount ? `<span class="badge prio-high">${s.highCount}</span>` : '<span style="color:var(--text-muted);">0</span>'}</td>
+      <td>${s.nextDue ? `<span class="task-due ${s.nextDueOverdue ? 'overdue' : ''}">${escapeHtml(s.nextDue)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
+      <td>${s.topTags.length ? s.topTags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
+      <td style="text-align:right;color:var(--accent);font-weight:600;white-space:nowrap;">Enter →</td>
+    </tr>`
+    )
+    .join('');
+}
+
 function renderProjectFoldersOuterHtml(items, layout) {
   const groups = buildTaskGroups(items, 'project');
   if (!groups.length) return '<div class="empty-state">No projects match these filters.</div>';
@@ -1622,55 +2079,24 @@ function renderProjectFoldersOuterHtml(items, layout) {
     `;
   }
 
-  // 3. TABLE LAYOUT: Multi-column project summary table with double-click stacked sorting
+  // 3. TABLE LAYOUT: Multi-column project summary table with double-click stacked sorting + per-column filters
   if (layout === 'table') {
     const fStack = state.taskFilter.folderTableSortStack || [];
-    const sortedStats = sortWithStack(statsList, fStack, compareFoldersByCol);
-    const fLabels = { label: 'Project', state: 'State', progress: 'Progress', open: 'Open', done: 'Done', high: 'High', due: 'Next Due', tags: 'Top Tags' };
+    const fFilters = state.taskFilter.folderTableFilters || {};
+    const activeCount = countActiveColumnFilters(fFilters, FOLDER_TABLE_COLUMNS);
     return `
-      ${renderSortStatusStrip(fStack, fLabels, 'clearFolderSortBtn')}
+      ${renderSortStatusStrip(fStack, FOLDER_TABLE_COLUMNS, activeCount, 'folder')}
       <div class="task-table-wrap">
-        <table class="task-table">
+        <table class="task-table" data-table-kind="folder">
           <thead>
             <tr>
-              ${renderSortableTh('label', 'Project', fStack, 'data-folder-sort-col')}
-              ${renderSortableTh('state', 'State', fStack, 'data-folder-sort-col')}
-              ${renderSortableTh('progress', 'Progress', fStack, 'data-folder-sort-col')}
-              ${renderSortableTh('open', 'Open', fStack, 'data-folder-sort-col')}
-              ${renderSortableTh('done', 'Done', fStack, 'data-folder-sort-col')}
-              ${renderSortableTh('high', 'High', fStack, 'data-folder-sort-col')}
-              ${renderSortableTh('due', 'Next Due', fStack, 'data-folder-sort-col')}
-              ${renderSortableTh('tags', 'Top Tags', fStack, 'data-folder-sort-col')}
+              ${FOLDER_TABLE_COLUMNS.map((c) => renderSortableTh(c.key, c.label, fStack, 'data-folder-sort-col', c.thStyle || '', c.type)).join('')}
               <th style="text-align:right;"></th>
             </tr>
+            ${renderColumnFilterRowHtml(FOLDER_TABLE_COLUMNS, fFilters, 'folder')}
           </thead>
-          <tbody>
-            ${sortedStats
-              .map(
-                (s) => `
-              <tr class="folder-table-row" data-open-folder="${escapeHtml(s.label)}">
-                <td>
-                  <span style="display:inline-flex;align-items:center;gap:8px;font-weight:620;color:var(--text-primary);">
-                    <span class="lang-dot" style="background:${s.color}" title="Status: ${escapeHtml(s.stateLabel)}"></span>
-                    <span>${escapeHtml(s.label)}</span>
-                  </span>
-                </td>
-                <td><span class="badge ${s.badgeClass}">${escapeHtml(s.stateLabel)}</span></td>
-                <td>
-                  <div class="proj-progress-wrap" style="min-width:120px;">
-                    <div class="proj-progress-track"><div class="proj-progress-fill" style="width:${s.completionPct}%"></div></div>
-                    <span class="proj-progress-pct">${s.completionPct}%</span>
-                  </div>
-                </td>
-                <td style="font-family:var(--font-mono);">${s.openCount}</td>
-                <td style="font-family:var(--font-mono);color:var(--text-secondary);">${s.doneCount}</td>
-                <td>${s.highCount ? `<span class="badge prio-high">${s.highCount}</span>` : '<span style="color:var(--text-muted);">0</span>'}</td>
-                <td>${s.nextDue ? `<span class="task-due ${s.nextDueOverdue ? 'overdue' : ''}">${escapeHtml(s.nextDue)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
-                <td>${s.topTags.length ? s.topTags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
-                <td style="text-align:right;color:var(--accent);font-weight:600;white-space:nowrap;">Enter →</td>
-              </tr>`
-              )
-              .join('')}
+          <tbody data-folder-tbody="1">
+            ${renderFolderTableRowsHtml(statsList)}
           </tbody>
         </table>
       </div>
@@ -1728,7 +2154,7 @@ function renderTasksListMarkup(filtered) {
       const innerHtml =
         layout === 'board'
           ? renderTaskBoardHtml(folderItems, 'none')
-          : renderItemsInLayout(folderItems, layout);
+          : renderItemsInLayout(folderItems, layout, `folder:${activeFolderProject}`);
       return `
         <div class="folder-breadcrumb">
           <div class="folder-crumb-left">
@@ -1771,7 +2197,7 @@ function renderTasksListMarkup(filtered) {
             </span>
             <span class="group-count">${g.items.length}</span>
           </button>
-          ${isCollapsed ? '' : renderItemsInLayout(g.items, layout)}
+          ${isCollapsed ? '' : renderItemsInLayout(g.items, layout, g.key)}
         </div>`;
       })
       .join('');
@@ -1969,8 +2395,87 @@ function renderTasksView(container) {
   `;
 
   const listHost = container.querySelector('#tasksListHost');
+  const bindTableStatusButtons = (root) => {
+    root.querySelectorAll('[data-clear-sort]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.clearSort === 'folder') state.taskFilter.folderTableSortStack = [];
+        else state.taskFilter.tableSortStack = [];
+        refreshListOnly();
+      });
+    });
+    root.querySelectorAll('[data-clear-filters]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.clearFilters === 'folder') state.taskFilter.folderTableFilters = {};
+        else state.taskFilter.tableFilters = {};
+        refreshListOnly();
+      });
+    });
+  };
+
+  const refreshTableBodiesOnly = (kind) => {
+    const filtered = getFilteredSortedTasks();
+    if (kind === 'folder') {
+      const groups = buildTaskGroups(filtered, 'project');
+      const statsList = groups.map((g) => computeProjectFolderStats(g.label, g.items));
+      const tbody = listHost.querySelector('tbody[data-folder-tbody]');
+      if (tbody) {
+        tbody.innerHTML = renderFolderTableRowsHtml(statsList);
+        tbody.querySelectorAll('[data-open-folder]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.taskFilter.activeFolderProject = btn.dataset.openFolder;
+            refreshListOnly();
+          });
+        });
+      }
+      const activeCount = countActiveColumnFilters(state.taskFilter.folderTableFilters, FOLDER_TABLE_COLUMNS);
+      listHost.querySelectorAll('[data-table-status="folder"]').forEach((bar) => {
+        bar.innerHTML = renderTableStatusStripInner(
+          state.taskFilter.folderTableSortStack || [],
+          FOLDER_TABLE_COLUMNS,
+          activeCount,
+          'folder'
+        );
+        bindTableStatusButtons(bar);
+      });
+      return;
+    }
+
+    // Task table(s)
+    const { groupBy, activeFolderProject } = state.taskFilter;
+    const groupedMap =
+      groupBy === 'tag' || groupBy === 'project'
+        ? new Map(buildTaskGroups(filtered, groupBy).map((g) => [g.key, g.items]))
+        : null;
+
+    listHost.querySelectorAll('tbody[data-task-tbody]').forEach((tbody) => {
+      const gKey = tbody.dataset.taskTbody || 'all';
+      let baseItems = filtered;
+      if (gKey.startsWith('folder:') && activeFolderProject) {
+        baseItems = filtered.filter(
+          (t) => (t.projectId || 'Unassigned').toLowerCase() === activeFolderProject.toLowerCase()
+        );
+      } else if (gKey !== 'all' && groupedMap && groupedMap.has(gKey)) {
+        baseItems = groupedMap.get(gKey);
+      }
+      tbody.innerHTML = renderTaskTableRowsHtml(baseItems);
+      bindTaskRowEvents(tbody);
+    });
+
+    const activeCount = countActiveColumnFilters(state.taskFilter.tableFilters, TASK_TABLE_COLUMNS);
+    listHost.querySelectorAll('[data-table-status="task"]').forEach((bar) => {
+      bar.innerHTML = renderTableStatusStripInner(
+        state.taskFilter.tableSortStack || [],
+        TASK_TABLE_COLUMNS,
+        activeCount,
+        'task'
+      );
+      bindTableStatusButtons(bar);
+    });
+  };
+
   const bindListInteractions = () => {
     bindTaskRowEvents(listHost);
+    bindTableStatusButtons(listHost);
     listHost.querySelectorAll('[data-toggle-group]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.toggleGroup;
@@ -1998,10 +2503,6 @@ function renderTasksView(container) {
         refreshListOnly();
       });
     });
-    listHost.querySelector('#clearTaskSortBtn')?.addEventListener('click', () => {
-      state.taskFilter.tableSortStack = [];
-      refreshListOnly();
-    });
     listHost.querySelectorAll('[data-folder-sort-col]').forEach((th) => {
       th.addEventListener('dblclick', () => {
         state.taskFilter.folderTableSortStack = pushSortColumn(
@@ -2011,9 +2512,70 @@ function renderTasksView(container) {
         refreshListOnly();
       });
     });
-    listHost.querySelector('#clearFolderSortBtn')?.addEventListener('click', () => {
-      state.taskFilter.folderTableSortStack = [];
-      refreshListOnly();
+
+    // Live per-column filter inputs (zero focus loss — only tbody & status strip re-render)
+    listHost.querySelectorAll('[data-col-filter-input]').forEach((input) => {
+      input.addEventListener('input', () => {
+        const col = input.dataset.colFilterInput;
+        const kind = input.dataset.filterKind;
+        const cols = kind === 'folder' ? FOLDER_TABLE_COLUMNS : TASK_TABLE_COLUMNS;
+        const colDef = cols.find((c) => c.key === col);
+        const map = kind === 'folder' ? state.taskFilter.folderTableFilters : state.taskFilter.tableFilters;
+        const prev = getFilterStateEntry(map, colDef);
+        map[col] = { op: prev.op, val: input.value };
+
+        // Keep mirror inputs in multi-group tables synced without touching active element
+        listHost
+          .querySelectorAll(`[data-col-filter-input="${col}"][data-filter-kind="${kind}"]`)
+          .forEach((other) => {
+            if (other !== input) other.value = input.value;
+            other.closest('.col-filter-box')?.classList.toggle('active', isColumnFilterActive(map[col]));
+          });
+        refreshTableBodiesOnly(kind);
+      });
+    });
+
+    listHost.querySelectorAll('[data-col-filter-op]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const col = sel.dataset.colFilterOp;
+        const kind = sel.dataset.filterKind;
+        const cols = kind === 'folder' ? FOLDER_TABLE_COLUMNS : TASK_TABLE_COLUMNS;
+        const colDef = cols.find((c) => c.key === col);
+        const map = kind === 'folder' ? state.taskFilter.folderTableFilters : state.taskFilter.tableFilters;
+        const prev = getFilterStateEntry(map, colDef);
+        const wasUnary = UNARY_FILTER_OPS.has(prev.op);
+        const isUnary = UNARY_FILTER_OPS.has(sel.value);
+        map[col] = { op: sel.value, val: prev.val };
+
+        const ops = COLUMN_FILTER_OPS[colDef.type] || COLUMN_FILTER_OPS.text;
+        const opObj = ops.find((o) => o.id === sel.value) || ops[0];
+
+        listHost
+          .querySelectorAll(`[data-col-filter-op="${col}"][data-filter-kind="${kind}"]`)
+          .forEach((otherSel) => {
+            if (otherSel !== sel) otherSel.value = sel.value;
+            const tip = `Filter type (${colDef.type}): ${opObj.label}`;
+            otherSel.title = tip;
+            const wrap = otherSel.closest('.col-filter-op-wrap');
+            if (wrap) {
+              wrap.title = tip;
+              const badge = wrap.querySelector('.col-filter-op-badge');
+              if (badge) badge.textContent = opObj.sym || '⊃';
+            }
+            const box = otherSel.closest('.col-filter-box');
+            const inp = box?.querySelector('.col-filter-input');
+            if (inp) {
+              inp.disabled = isUnary;
+              inp.placeholder = isUnary ? opObj.label : colDef.placeholder;
+            }
+            box?.classList.toggle('active', isColumnFilterActive(map[col]));
+          });
+
+        if (wasUnary && !isUnary) {
+          sel.closest('.col-filter-box')?.querySelector('.col-filter-input')?.focus();
+        }
+        refreshTableBodiesOnly(kind);
+      });
     });
   };
   const refreshListOnly = () => {
