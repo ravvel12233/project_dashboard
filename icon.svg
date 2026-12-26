@@ -1,25 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1224"/>
-      <stop offset="55%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#172038"/>
+      <stop offset="0%" stop-color="#0b0e14"/>
+      <stop offset="100%" stop-color="#141925"/>
     </linearGradient>
     <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="55%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#0284c7"/>
     </linearGradient>
   </defs>
   <rect width="512" height="512" rx="112" fill="url(#bg)"/>
-  <rect x="28" y="28" width="456" height="456" rx="92" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="6"/>
-  <rect x="92" y="108" width="108" height="296" rx="28" fill="rgba(255,255,255,0.07)" stroke="rgba(255,255,255,0.14)" stroke-width="5"/>
-  <rect x="228" y="108" width="192" height="128" rx="28" fill="url(#accent)" opacity="0.92"/>
-  <rect x="228" y="264" width="192" height="140" rx="28" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.14)" stroke-width="5"/>
-  <circle cx="146" cy="166" r="18" fill="#38bdf8"/>
-  <rect x="122" y="216" width="48" height="14" rx="7" fill="rgba(255,255,255,0.35)"/>
-  <rect x="122" y="252" width="48" height="14" rx="7" fill="rgba(255,255,255,0.22)"/>
-  <rect x="122" y="288" width="48" height="14" rx="7" fill="rgba(255,255,255,0.22)"/>
-  <rect x="256" y="298" width="128" height="16" rx="8" fill="rgba(255,255,255,0.45)"/>
-  <rect x="256" y="336" width="88" height="14" rx="7" fill="rgba(255,255,255,0.24)"/>
+  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="5"/>
+  <rect x="88" y="104" width="112" height="304" rx="26" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.14)" stroke-width="4"/>
+  <rect x="228" y="104" width="196" height="132" rx="26" fill="url(#accent)"/>
+  <rect x="228" y="264" width="196" height="144" rx="26" fill="rgba(255,255,255,0.07)" stroke="rgba(255,255,255,0.14)" stroke-width="4"/>
+  <circle cx="144" cy="164" r="18" fill="#38bdf8"/>
+  <rect x="118" y="216" width="52" height="14" rx="7" fill="rgba(255,255,255,0.42)"/>
+  <rect x="118" y="252" width="52" height="14" rx="7" fill="rgba(255,255,255,0.22)"/>
+  <rect x="118" y="288" width="52" height="14" rx="7" fill="rgba(255,255,255,0.22)"/>
+  <rect x="260" y="302" width="128" height="16" rx="8" fill="rgba(255,255,255,0.52)"/>
+  <rect x="260" y="340" width="84" height="14" rx="7" fill="rgba(255,255,255,0.26)"/>
 </svg>

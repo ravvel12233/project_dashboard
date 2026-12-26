@@ -599,7 +599,10 @@ async function deleteTaskById(id) {
 // Shell, Theme & Navigation Rendering
 // ============================================================================
 function applyThemeAndShell() {
-  document.documentElement.setAttribute('data-theme', state.ui.theme || 'dark');
+  const theme = state.ui.theme || 'dark';
+  document.documentElement.setAttribute('data-theme', theme);
+  const themeMeta = document.getElementById('themeColorMeta');
+  if (themeMeta) themeMeta.setAttribute('content', theme === 'light' ? '#f4f6fa' : '#090b10');
   const shell = document.getElementById('appShell');
   shell.classList.toggle('sidebar-collapsed', Boolean(state.ui.sidebarCollapsed));
 
@@ -634,9 +637,12 @@ function renderSidebarAndChrome() {
   document.getElementById('navChatsCount').textContent = chats.length;
   document.getElementById('rightChatsCount').textContent = chats.length;
 
-  // Highlight active nav item (desktop + mobile)
+  // Highlight active nav item (desktop + mobile) with semantic aria-current
   document.querySelectorAll('[data-view]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.view === state.view);
+    const isActive = btn.dataset.view === state.view;
+    btn.classList.toggle('active', isActive);
+    if (isActive) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
   });
 
   // Topbar title
@@ -733,28 +739,28 @@ function renderHomeView(container) {
     .slice(0, 7);
 
   container.innerHTML = `
-    <!-- Homepage-Style Symmetric 4-Tile Stat Strip -->
+    <!-- Homepage-Style Symmetric 4-Tile Stat Strip (Semantic Buttons) -->
     <section class="stat-strip" aria-label="Workspace metrics">
-      <div class="glass-card interactive stat-tile" data-jump="projects">
-        <span class="stat-label">Projects <span>↗</span></span>
+      <button type="button" class="glass-card interactive stat-tile" data-jump="projects">
+        <span class="stat-label">Projects <span aria-hidden="true">↗</span></span>
         <span class="stat-value">${projects.length}</span>
         <span class="stat-sub">${projects.length ? 'GitHub repositories' : 'Connect PAT for private'}</span>
-      </div>
-      <div class="glass-card interactive stat-tile" data-jump="tasks">
-        <span class="stat-label">Open Tasks <span>↗</span></span>
+      </button>
+      <button type="button" class="glass-card interactive stat-tile" data-jump="tasks">
+        <span class="stat-label">Open Tasks <span aria-hidden="true">↗</span></span>
         <span class="stat-value">${openItems.length}</span>
         <span class="stat-sub">${highCount} high · ${openItems.filter((i) => i.kind === 'idea').length} idea${openItems.filter((i) => i.kind === 'idea').length === 1 ? '' : 's'}</span>
-      </div>
-      <div class="glass-card interactive stat-tile" data-jump="tasks-sched">
-        <span class="stat-label">Scheduled <span>↗</span></span>
+      </button>
+      <button type="button" class="glass-card interactive stat-tile" data-jump="tasks-sched">
+        <span class="stat-label">Scheduled <span aria-hidden="true">↗</span></span>
         <span class="stat-value">${scheduled.length}</span>
         <span class="stat-sub">${overdueCount ? `${overdueCount} overdue` : 'On schedule'}</span>
-      </div>
-      <div class="glass-card interactive stat-tile" data-jump="chats">
-        <span class="stat-label">Code Chats <span>↗</span></span>
+      </button>
+      <button type="button" class="glass-card interactive stat-tile" data-jump="chats">
+        <span class="stat-label">Code Chats <span aria-hidden="true">↗</span></span>
         <span class="stat-value">${chats.length}</span>
         <span class="stat-sub">${chats.length ? 'Synced Markdown' : 'Ready for AI repo'}</span>
-      </div>
+      </button>
     </section>
 
     <!-- Main 2-Column Home Grid (Open Sections, Zero Nested-Card Bloat) -->
@@ -784,7 +790,7 @@ function renderHomeView(container) {
         </div>
         <div class="glass-card panel-section">
           <form class="quick-add-row" id="homeQuickAddForm">
-            <input type="text" class="glass-input" id="homeQuickTitle" placeholder="Quick add work task or idea..." required />
+            <input type="text" class="glass-input" id="homeQuickTitle" placeholder="Quick add work task or idea&hellip;" aria-label="Quick add work task or idea" required />
             <select class="glass-select" id="homeQuickKind" aria-label="Type">
               <option value="task">Task</option>
               <option value="idea">Idea</option>
@@ -916,14 +922,14 @@ function renderProjectCardHtml(p, compact = false) {
       <p class="project-desc">${escapeHtml(p.notes || 'No project notes yet.')}</p>
       <div class="project-meta-strip">
         <span>${escapeHtml(metaParts.join(' · '))}</span>
-        <div style="margin-left:auto;display:flex;gap:3px;align-items:center;">
-          <button class="btn btn-xs ${isScoped ? 'btn-primary' : 'btn-ghost'}" data-scope-project="${escapeHtml(p.id)}">
+        <div style="margin-left:auto;display:flex;gap:3px;align-items:center;flex-wrap:wrap;max-width:100%;">
+          <button type="button" class="btn btn-xs ${isScoped ? 'btn-primary' : 'btn-ghost'}" data-scope-project="${escapeHtml(p.id)}">
             ${isScoped ? 'Scoped' : 'Filter'}
           </button>
-          ${p.htmlUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.htmlUrl)}" target="_blank" rel="noopener" title="Open on GitHub">GitHub ↗</a>` : ''}
-          ${p.liveUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.liveUrl)}" target="_blank" rel="noopener" title="Open Live URL">Live ↗</a>` : ''}
-          ${!compact ? `<button class="icon-btn btn-xs" data-pin-toggle="${escapeHtml(p.id)}" title="${p.pinned ? 'Unpin' : 'Pin'}">${p.pinned ? '★' : '☆'}</button>` : ''}
-          <button class="icon-btn btn-xs" data-edit-project="${escapeHtml(p.id)}" title="Edit project details">✎</button>
+          ${p.htmlUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.htmlUrl)}" target="_blank" rel="noopener" title="Open on GitHub">GitHub&nbsp;↗</a>` : ''}
+          ${p.liveUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.liveUrl)}" target="_blank" rel="noopener" title="Open Live URL">Live&nbsp;↗</a>` : ''}
+          ${!compact ? `<button type="button" class="icon-btn btn-xs" data-pin-toggle="${escapeHtml(p.id)}" title="${p.pinned ? 'Unpin' : 'Pin'}" aria-label="${p.pinned ? 'Unpin project' : 'Pin project'}">${p.pinned ? '★' : '☆'}</button>` : ''}
+          <button type="button" class="icon-btn btn-xs" data-edit-project="${escapeHtml(p.id)}" title="Edit project details" aria-label="Edit project details">✎</button>
         </div>
       </div>
     </article>
@@ -962,7 +968,7 @@ function renderProjectsView(container) {
           .join('')}
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <input type="search" id="projectSearchInput" class="glass-input" style="width:200px;" placeholder="Search repositories..." value="${escapeHtml(
+        <input type="search" id="projectSearchInput" class="glass-input" style="width:210px;" placeholder="Search repositories&hellip;" aria-label="Search repositories" value="${escapeHtml(
           state.projectFilter.query
         )}" />
       </div>
@@ -1547,11 +1553,13 @@ function renderSortableTh(col, label, stack, attrName = 'data-sort-col', extraSt
   const idx = stack.findIndex((s) => s.col === col);
   const active = idx >= 0;
   const arrow = active ? (stack[idx].dir === 'asc' ? '↑' : '↓') : '';
+  const ariaSort = active ? (stack[idx].dir === 'asc' ? 'ascending' : 'descending') : 'none';
   const rankBadge = active
-    ? `<span class="sort-rank-badge ${idx > 0 ? 'secondary' : ''}">${arrow}${idx + 1}</span>`
+    ? `<span class="sort-rank-badge ${idx > 0 ? 'secondary' : ''}" aria-hidden="true">${arrow}${idx + 1}</span>`
     : '';
   const typeHint = colType ? ` (${colType})` : '';
-  return `<th class="sortable-th ${active ? 'is-sorted' : ''}" ${attrName}="${escapeHtml(col)}" title="Double-click to sort by ${escapeHtml(label)}${typeHint}"${extraStyle ? ` style="${extraStyle}"` : ''}>${escapeHtml(label)}${rankBadge}</th>`;
+  const numClass = colType === 'number' && col !== 'progress' ? ' num-col' : '';
+  return `<th class="sortable-th${numClass} ${active ? 'is-sorted' : ''}" tabindex="0" aria-sort="${ariaSort}" ${attrName}="${escapeHtml(col)}" title="Double-click (or press Enter) to sort by ${escapeHtml(label)}${typeHint}"${extraStyle ? ` style="${extraStyle}"` : ''}>${escapeHtml(label)}${rankBadge}</th>`;
 }
 
 function renderTableStatusStripInner(stack, columns, activeFilterCount, kind) {
@@ -1680,7 +1688,7 @@ function renderTaskTableRowsHtml(items) {
   const filtered = applyTaskColumnFilters(items);
   const sorted = sortWithStack(filtered, stack, compareTasksByCol);
   if (!sorted.length) {
-    return `<tr><td colspan="${TASK_TABLE_COLUMNS.length + 1}" class="table-empty-cell">No tasks match the column filters.</td></tr>`;
+    return `<tr><td colspan="${TASK_TABLE_COLUMNS.length + 1}" class="table-empty-cell"><div class="table-empty-inner"><span>No tasks match the active column filters.</span><button type="button" class="btn btn-xs" data-clear-filters="task">Reset column filters</button></div></td></tr>`;
   }
   return sorted
     .map((t) => {
@@ -1709,10 +1717,10 @@ function renderTaskTableRowsHtml(items) {
           <td>${(t.tags || []).length ? t.tags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
           <td style="text-align:right;">
             <div class="task-row-actions" style="justify-content:flex-end;opacity:1;">
-              <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck">↗</button>
-              <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit">✎</button>
-              <button class="icon-btn btn-xs danger-icon" data-delete-task="${escapeHtml(t.id)}" title="Delete">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+              <button type="button" class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck" aria-label="Push to TapDeck">↗</button>
+              <button type="button" class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit" aria-label="Edit task">✎</button>
+              <button type="button" class="icon-btn btn-xs danger-icon" data-delete-task="${escapeHtml(t.id)}" title="Delete" aria-label="Delete task">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <polyline points="3 6 5 6 21 6"></polyline>
                   <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
                   <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
@@ -1997,15 +2005,15 @@ function renderFolderTableRowsHtml(statsList) {
   const filteredStats = applyFolderColumnFilters(statsList);
   const sortedStats = sortWithStack(filteredStats, fStack, compareFoldersByCol);
   if (!sortedStats.length) {
-    return `<tr><td colspan="${FOLDER_TABLE_COLUMNS.length + 1}" class="table-empty-cell">No projects match the column filters.</td></tr>`;
+    return `<tr><td colspan="${FOLDER_TABLE_COLUMNS.length + 1}" class="table-empty-cell"><div class="table-empty-inner"><span>No projects match the active column filters.</span><button type="button" class="btn btn-xs" data-clear-filters="folder">Reset column filters</button></div></td></tr>`;
   }
   return sortedStats
     .map(
       (s) => `
     <tr class="folder-table-row" data-open-folder="${escapeHtml(s.label)}">
       <td>
-        <span style="display:inline-flex;align-items:center;gap:8px;font-weight:620;color:var(--text-primary);">
-          <span class="lang-dot" style="background:${s.color}" title="Status: ${escapeHtml(s.stateLabel)}"></span>
+        <span style="display:inline-flex;align-items:center;gap:8px;font-weight:600;color:var(--text-primary);">
+          <span class="lang-dot" style="background:${s.color}" title="Status: ${escapeHtml(s.stateLabel)}" aria-hidden="true"></span>
           <span>${escapeHtml(s.label)}</span>
         </span>
       </td>
@@ -2016,12 +2024,12 @@ function renderFolderTableRowsHtml(statsList) {
           <span class="proj-progress-pct">${s.completionPct}%</span>
         </div>
       </td>
-      <td style="font-family:var(--font-mono);">${s.openCount}</td>
-      <td style="font-family:var(--font-mono);color:var(--text-secondary);">${s.doneCount}</td>
-      <td>${s.highCount ? `<span class="badge prio-high">${s.highCount}</span>` : '<span style="color:var(--text-muted);">0</span>'}</td>
+      <td class="num-col" style="font-family:var(--font-mono);">${s.openCount}</td>
+      <td class="num-col" style="font-family:var(--font-mono);color:var(--text-secondary);">${s.doneCount}</td>
+      <td class="num-col">${s.highCount ? `<span class="badge prio-high">${s.highCount}</span>` : '<span style="color:var(--text-muted);font-family:var(--font-mono);">0</span>'}</td>
       <td>${s.nextDue ? `<span class="task-due ${s.nextDueOverdue ? 'overdue' : ''}">${escapeHtml(s.nextDue)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
       <td>${s.topTags.length ? s.topTags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
-      <td style="text-align:right;color:var(--accent);font-weight:600;white-space:nowrap;">Enter →</td>
+      <td style="text-align:right;color:var(--accent);font-weight:600;white-space:nowrap;">Enter&nbsp;→</td>
     </tr>`
     )
     .join('');
@@ -2252,15 +2260,15 @@ function renderTasksView(container) {
       <div class="pill-tabs" style="align-items:center;">
         <!-- Bubble 1: Status (Active, Overdue, Done, All) -->
         <div class="filter-dropdown" data-dd="status">
-          <button type="button" class="pill-tab ${f.status !== 'all' ? 'active' : ''}" id="statusDropdownBtn">
-            Status: ${escapeHtml(statusLabels[f.status] || 'Active')} ▾
+          <button type="button" class="pill-tab ${f.status !== 'all' ? 'active' : ''}" id="statusDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'status'}" aria-controls="statusDropdownMenu">
+            Status: ${escapeHtml(statusLabels[f.status] || 'Active')}&nbsp;<span aria-hidden="true">▾</span>
           </button>
-          <div class="filter-dropdown-menu ${f.openMenu === 'status' ? '' : 'hidden'}" id="statusDropdownMenu" style="width:196px;">
+          <div class="filter-dropdown-menu ${f.openMenu === 'status' ? '' : 'hidden'}" id="statusDropdownMenu" role="menu" style="width:196px;">
             <div class="filter-dropdown-list">
               ${statusOptions
                 .map(
                   ([val, label, cnt]) => `
-                <button type="button" class="filter-dropdown-item ${f.status === val ? 'active' : ''}" data-pick-status="${val}">
+                <button type="button" role="menuitemradio" aria-checked="${f.status === val}" class="filter-dropdown-item ${f.status === val ? 'active' : ''}" data-pick-status="${val}">
                   <span>${label}</span>
                   <span class="muted-chip">${cnt}</span>
                 </button>`
@@ -2272,15 +2280,15 @@ function renderTasksView(container) {
 
         <!-- Bubble 2: Type (Tasks, Ideas, All) -->
         <div class="filter-dropdown" data-dd="type">
-          <button type="button" class="pill-tab ${f.type !== 'all' ? 'active' : ''}" id="typeDropdownBtn">
-            ${escapeHtml(typeLabels[f.type] || 'Tasks & Ideas')} ▾
+          <button type="button" class="pill-tab ${f.type !== 'all' ? 'active' : ''}" id="typeDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'type'}" aria-controls="typeDropdownMenu">
+            ${escapeHtml(typeLabels[f.type] || 'Tasks & Ideas')}&nbsp;<span aria-hidden="true">▾</span>
           </button>
-          <div class="filter-dropdown-menu ${f.openMenu === 'type' ? '' : 'hidden'}" id="typeDropdownMenu" style="width:206px;">
+          <div class="filter-dropdown-menu ${f.openMenu === 'type' ? '' : 'hidden'}" id="typeDropdownMenu" role="menu" style="width:206px;">
             <div class="filter-dropdown-list">
               ${typeOptions
                 .map(
                   ([val, label, cnt]) => `
-                <button type="button" class="filter-dropdown-item ${f.type === val ? 'active' : ''}" data-pick-type="${val}">
+                <button type="button" role="menuitemradio" aria-checked="${f.type === val}" class="filter-dropdown-item ${f.type === val ? 'active' : ''}" data-pick-type="${val}">
                   <span>${label}</span>
                   <span class="muted-chip">${cnt}</span>
                 </button>`
@@ -2292,23 +2300,25 @@ function renderTasksView(container) {
 
         <!-- Bubble 3: Searchable Projects Dropdown -->
         <div class="filter-dropdown" data-dd="project" id="projectFilterDropdown">
-          <button type="button" class="pill-tab ${state.scopeProjectId ? 'active' : ''}" id="projectDropdownBtn">
-            ${state.scopeProjectId ? `Project: ${escapeHtml(state.scopeProjectId)} ▾` : 'Projects ▾'}
+          <button type="button" class="pill-tab ${state.scopeProjectId ? 'active' : ''}" id="projectDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'project'}" aria-controls="projectDropdownMenu">
+            ${state.scopeProjectId ? `Project: ${escapeHtml(state.scopeProjectId)}` : 'Projects'}&nbsp;<span aria-hidden="true">▾</span>
           </button>
-          <div class="filter-dropdown-menu ${f.openMenu === 'project' ? '' : 'hidden'}" id="projectDropdownMenu">
-            <input type="search" class="glass-input" id="projectDropdownSearch" placeholder="Search projects..." value="${escapeHtml(
+          <div class="filter-dropdown-menu ${f.openMenu === 'project' ? '' : 'hidden'}" id="projectDropdownMenu" role="menu">
+            <input type="search" class="glass-input" id="projectDropdownSearch" placeholder="Search projects&hellip;" aria-label="Search projects" value="${escapeHtml(
               f.projectSearch || ''
             )}" />
             <div class="filter-dropdown-list" id="projectDropdownList">
-              <button type="button" class="filter-dropdown-item ${!state.scopeProjectId ? 'active' : ''}" data-pick-project="">
-                <span>All Projects</span>
+              <button type="button" role="menuitemradio" aria-checked="${!state.scopeProjectId}" class="filter-dropdown-item ${!state.scopeProjectId ? 'active' : ''}" data-pick-project="">
+                <span>All&nbsp;Projects</span>
                 <span class="muted-chip">${all.filter((t) => !t.done).length}</span>
               </button>
               ${
                 visibleProjectOptions
                   .map(
                     (p) => `
-                <button type="button" class="filter-dropdown-item ${
+                <button type="button" role="menuitemradio" aria-checked="${
+                  state.scopeProjectId.toLowerCase() === p.id.toLowerCase()
+                }" class="filter-dropdown-item ${
                   state.scopeProjectId.toLowerCase() === p.id.toLowerCase() ? 'active' : ''
                 }" data-pick-project="${escapeHtml(p.id)}">
                   <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
@@ -2323,32 +2333,32 @@ function renderTasksView(container) {
       </div>
 
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-        <button class="btn btn-sm" id="tasksBulkImportBtn">Bulk Import</button>
-        <button class="btn btn-sm" id="tasksPullTapDeckBtn">Pull TapDeck</button>
-        <button class="btn btn-primary btn-sm" id="tasksNewBtn">+ New Task</button>
+        <button type="button" class="btn btn-sm" id="tasksBulkImportBtn">Bulk Import</button>
+        <button type="button" class="btn btn-sm" id="tasksPullTapDeckBtn">Pull TapDeck</button>
+        <button type="button" class="btn btn-primary btn-sm" id="tasksNewBtn">+&nbsp;New Task</button>
       </div>
     </div>
 
     <div class="glass-card panel-section">
       <!-- Clean Search Bar (Name / Date / Time) + Group Bubble + Inline/Folders + View Bubble -->
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-bottom:10px;border-bottom:1px solid var(--border-hairline);">
-        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:170px;" placeholder="Search tasks by name, date, or time..." value="${escapeHtml(
+        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:170px;" placeholder="Search tasks by name, date, or time&hellip;" aria-label="Search tasks by name, date, or time" value="${escapeHtml(
           f.query || ''
         )}" />
 
         <!-- Group By Bubble -->
         <div class="filter-dropdown" data-dd="group">
-          <button type="button" class="pill-tab ${f.groupBy !== 'none' ? 'active' : ''}" id="groupDropdownBtn">
-            Group: ${escapeHtml(groupLabels[f.groupBy] || 'None')} ▾
+          <button type="button" class="pill-tab ${f.groupBy !== 'none' ? 'active' : ''}" id="groupDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'group'}" aria-controls="groupDropdownMenu">
+            Group: ${escapeHtml(groupLabels[f.groupBy] || 'None')}&nbsp;<span aria-hidden="true">▾</span>
           </button>
-          <div class="filter-dropdown-menu align-right ${f.openMenu === 'group' ? '' : 'hidden'}" id="groupDropdownMenu" style="width:176px;">
+          <div class="filter-dropdown-menu align-right ${f.openMenu === 'group' ? '' : 'hidden'}" id="groupDropdownMenu" role="menu" style="width:176px;">
             <div class="filter-dropdown-list">
               ${groupOptions
                 .map(
                   ([val, label]) => `
-                <button type="button" class="filter-dropdown-item ${f.groupBy === val ? 'active' : ''}" data-pick-group="${val}">
+                <button type="button" role="menuitemradio" aria-checked="${f.groupBy === val}" class="filter-dropdown-item ${f.groupBy === val ? 'active' : ''}" data-pick-group="${val}">
                   <span>${label}</span>
-                  ${f.groupBy === val ? '<span style="color:var(--accent);">✓</span>' : ''}
+                  ${f.groupBy === val ? '<span style="color:var(--accent);" aria-hidden="true">✓</span>' : ''}
                 </button>`
                 )
                 .join('')}
@@ -2361,25 +2371,25 @@ function renderTasksView(container) {
           f.groupBy === 'project'
             ? `
           <div class="level-switcher" role="group" aria-label="Project group level">
-            <button type="button" class="level-sw-btn ${f.projectMode === 'inline' ? 'active' : ''}" data-project-mode="inline">Inline</button>
-            <button type="button" class="level-sw-btn ${f.projectMode === 'folders' ? 'active' : ''}" data-project-mode="folders">Folders</button>
+            <button type="button" class="level-sw-btn ${f.projectMode === 'inline' ? 'active' : ''}" aria-pressed="${f.projectMode === 'inline'}" data-project-mode="inline">Inline</button>
+            <button type="button" class="level-sw-btn ${f.projectMode === 'folders' ? 'active' : ''}" aria-pressed="${f.projectMode === 'folders'}" data-project-mode="folders">Folders</button>
           </div>`
             : ''
         }
 
         <!-- View Layout Bubble Dropdown -->
         <div class="filter-dropdown" data-dd="view">
-          <button type="button" class="pill-tab ${f.layout !== 'list' ? 'active' : ''}" id="viewDropdownBtn">
-            View: ${escapeHtml(layoutLabels[f.layout] || 'List')} ▾
+          <button type="button" class="pill-tab ${f.layout !== 'list' ? 'active' : ''}" id="viewDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'view'}" aria-controls="viewDropdownMenu">
+            View: ${escapeHtml(layoutLabels[f.layout] || 'List')}&nbsp;<span aria-hidden="true">▾</span>
           </button>
-          <div class="filter-dropdown-menu align-right ${f.openMenu === 'view' ? '' : 'hidden'}" id="viewDropdownMenu" style="width:186px;">
+          <div class="filter-dropdown-menu align-right ${f.openMenu === 'view' ? '' : 'hidden'}" id="viewDropdownMenu" role="menu" style="width:186px;">
             <div class="filter-dropdown-list">
               ${layoutOptions
                 .map(
                   ([val, label]) => `
-                <button type="button" class="filter-dropdown-item ${f.layout === val ? 'active' : ''}" data-pick-layout="${val}">
+                <button type="button" role="menuitemradio" aria-checked="${f.layout === val}" class="filter-dropdown-item ${f.layout === val ? 'active' : ''}" data-pick-layout="${val}">
                   <span>${label}</span>
-                  ${f.layout === val ? '<span style="color:var(--accent);">✓</span>' : ''}
+                  ${f.layout === val ? '<span style="color:var(--accent);" aria-hidden="true">✓</span>' : ''}
                 </button>`
                 )
                 .join('')}
@@ -2420,6 +2430,7 @@ function renderTasksView(container) {
       const tbody = listHost.querySelector('tbody[data-folder-tbody]');
       if (tbody) {
         tbody.innerHTML = renderFolderTableRowsHtml(statsList);
+        bindTableStatusButtons(tbody);
         tbody.querySelectorAll('[data-open-folder]').forEach((btn) => {
           btn.addEventListener('click', () => {
             state.taskFilter.activeFolderProject = btn.dataset.openFolder;
@@ -2459,6 +2470,7 @@ function renderTasksView(container) {
       }
       tbody.innerHTML = renderTaskTableRowsHtml(baseItems);
       bindTaskRowEvents(tbody);
+      bindTableStatusButtons(tbody);
     });
 
     const activeCount = countActiveColumnFilters(state.taskFilter.tableFilters, TASK_TABLE_COLUMNS);
@@ -2498,18 +2510,32 @@ function renderTasksView(container) {
       refreshListOnly();
     });
     listHost.querySelectorAll('[data-sort-col]').forEach((th) => {
-      th.addEventListener('dblclick', () => {
+      const triggerSort = () => {
         state.taskFilter.tableSortStack = pushSortColumn(state.taskFilter.tableSortStack, th.dataset.sortCol);
         refreshListOnly();
+      };
+      th.addEventListener('dblclick', triggerSort);
+      th.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          triggerSort();
+        }
       });
     });
     listHost.querySelectorAll('[data-folder-sort-col]').forEach((th) => {
-      th.addEventListener('dblclick', () => {
+      const triggerSort = () => {
         state.taskFilter.folderTableSortStack = pushSortColumn(
           state.taskFilter.folderTableSortStack,
           th.dataset.folderSortCol
         );
         refreshListOnly();
+      };
+      th.addEventListener('dblclick', triggerSort);
+      th.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          triggerSort();
+        }
       });
     });
 
@@ -2586,7 +2612,9 @@ function renderTasksView(container) {
   const toggleMenu = (name) => {
     state.taskFilter.openMenu = state.taskFilter.openMenu === name ? null : name;
     for (const key of ['status', 'type', 'project', 'group', 'view']) {
-      container.querySelector(`#${key}DropdownMenu`)?.classList.toggle('hidden', state.taskFilter.openMenu !== key);
+      const isOpen = state.taskFilter.openMenu === key;
+      container.querySelector(`#${key}DropdownMenu`)?.classList.toggle('hidden', !isOpen);
+      container.querySelector(`#${key}DropdownBtn`)?.setAttribute('aria-expanded', String(isOpen));
     }
     if (state.taskFilter.openMenu === 'project') {
       setTimeout(() => container.querySelector('#projectDropdownSearch')?.focus(), 10);
@@ -3070,18 +3098,34 @@ function bindModalCloseButtons(card) {
   });
 }
 
+let lastModalTriggerEl = null;
+
 function openModal(html) {
+  lastModalTriggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const overlay = document.getElementById('modalOverlay');
   const card = document.getElementById('modalCard');
   card.innerHTML = html;
+  const heading = card.querySelector('.modal-header h3');
+  if (heading) {
+    heading.id = 'activeModalTitle';
+    overlay.setAttribute('aria-labelledby', 'activeModalTitle');
+  } else {
+    overlay.removeAttribute('aria-labelledby');
+  }
   overlay.classList.remove('hidden');
   bindModalCloseButtons(card);
   return card;
 }
 
 function closeModal() {
-  document.getElementById('modalOverlay').classList.add('hidden');
+  const overlay = document.getElementById('modalOverlay');
+  if (overlay.classList.contains('hidden')) return;
+  overlay.classList.add('hidden');
   document.getElementById('modalCard').innerHTML = '';
+  if (lastModalTriggerEl && document.contains(lastModalTriggerEl)) {
+    lastModalTriggerEl.focus();
+  }
+  lastModalTriggerEl = null;
 }
 
 function openTaskModal(existing) {
@@ -4268,6 +4312,7 @@ function wireGlobalEvents() {
     if (state.taskFilter.openMenu) {
       state.taskFilter.openMenu = null;
       document.querySelectorAll('.filter-dropdown-menu').forEach((m) => m.classList.add('hidden'));
+      document.querySelectorAll('[aria-haspopup="menu"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
     }
   };
 
