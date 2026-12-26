@@ -75,7 +75,7 @@ const state = {
   selectedChatId: null,
   rightPanelSearch: '',
   projectFilter: { query: '', status: 'all', layout: 'grid' },
-  taskFilter: { tab: 'active', priority: 'all', sort: 'smart', groupBy: 'none', projectMenuOpen: false, projectSearch: '' },
+  taskFilter: { query: '', tab: 'active', groupBy: 'none', projectMenuOpen: false, projectSearch: '' },
   chatFilter: { query: '', status: 'all' },
   tapdeckSession: loadTapDeckSession(),
   tapdeckSnapshot: null,
@@ -1033,9 +1033,36 @@ function renderTasksGroupedByTag(items) {
     .join('');
 }
 
-function renderTasksView(container) {
+function renderTasksGroupedByProject(items) {
+  if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
+  const groups = new Map();
+  for (const t of items) {
+    const label = t.projectId || 'Unassigned';
+    const key = label.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { label, items: [] });
+    groups.get(key).items.push(t);
+  }
+  const ordered = Array.from(groups.values()).sort((a, b) => a.label.localeCompare(b.label));
+  return ordered
+    .map(
+      (g) => `
+      <div class="task-group-block">
+        <div class="task-group-head">
+          <span>${escapeHtml(g.label)}</span>
+          <span class="group-count">${g.items.length}</span>
+        </div>
+        <div class="task-list">
+          ${g.items.map(renderTaskRowHtml).join('')}
+        </div>
+      </div>`
+    )
+    .join('');
+}
+
+function getFilteredSortedTasks() {
   const all = state.tasksDoc.items || [];
   const f = state.taskFilter;
+  const q = String(f.query || '').trim().toLowerCase();
 
   const filtered = all.filter((t) => {
     if (state.scopeProjectId && String(t.projectId || '').toLowerCase() !== state.scopeProjectId.toLowerCase()) {
@@ -1047,14 +1074,16 @@ function renderTasksView(container) {
     if (f.tab === 'scheduled' && (t.done || !t.dateKey)) return false;
     if (f.tab === 'overdue' && !isOverdue(t)) return false;
     if (f.tab === 'done' && !t.done) return false;
-    if (f.priority !== 'all' && (t.priority || 'none') !== f.priority) return false;
+    if (q) {
+      const dueStr = formatDue(t);
+      const hay = `${t.title} ${dueStr} ${t.dateKey || ''} ${t.projectId || ''} ${(t.tags || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
     return true;
   });
 
   const pw = { high: 0, medium: 1, low: 2, none: 3 };
   filtered.sort((a, b) => {
-    if (f.sort === 'date') return (a.dateKey || '9999').localeCompare(b.dateKey || '9999');
-    if (f.sort === 'updated') return (b.updatedAt || 0) - (a.updatedAt || 0);
     if (a.done !== b.done) return a.done ? 1 : -1;
     const oa = isOverdue(a) ? 0 : 1;
     const ob = isOverdue(b) ? 0 : 1;
@@ -1063,14 +1092,30 @@ function renderTasksView(container) {
     return (a.dateKey || '9999').localeCompare(b.dateKey || '9999');
   });
 
+  return filtered;
+}
+
+function renderTasksListMarkup(filtered) {
+  const g = state.taskFilter.groupBy;
+  if (g === 'tag') return renderTasksGroupedByTag(filtered);
+  if (g === 'project') return renderTasksGroupedByProject(filtered);
+  return `<div class="task-list">${
+    filtered.map(renderTaskRowHtml).join('') || '<div class="empty-state">No tasks match these filters.</div>'
+  }</div>`;
+}
+
+function renderTasksView(container) {
+  const all = state.tasksDoc.items || [];
+  const f = state.taskFilter;
+  const filtered = getFilteredSortedTasks();
+
   const projectOptions = getTaskProjectOptions();
   const projectSearchLower = String(f.projectSearch || '').trim().toLowerCase();
   const visibleProjectOptions = projectOptions.filter(
     (p) => !projectSearchLower || p.name.toLowerCase().includes(projectSearchLower)
   );
 
-  const tabs = [
-    ['active', 'Active'],
+  const restTabs = [
     ['tasks', 'Tasks'],
     ['ideas', 'Ideas'],
     ['scheduled', 'Scheduled'],
@@ -1082,17 +1127,12 @@ function renderTasksView(container) {
   container.innerHTML = `
     <div class="toolbar-row">
       <div class="pill-tabs" style="align-items:center;">
-        ${tabs
-          .map(
-            ([id, label]) =>
-              `<button class="pill-tab ${f.tab === id ? 'active' : ''}" data-t-tab="${id}">${label}</button>`
-          )
-          .join('')}
+        <button class="pill-tab ${f.tab === 'active' ? 'active' : ''}" data-t-tab="active">Active</button>
 
-        <!-- Searchable Project Filter Dropdown -->
+        <!-- Searchable Projects Filter Bubble -->
         <div class="filter-dropdown" id="projectFilterDropdown">
           <button type="button" class="pill-tab ${state.scopeProjectId ? 'active' : ''}" id="projectDropdownBtn">
-            Project: ${escapeHtml(state.scopeProjectId || 'All')} ▾
+            ${state.scopeProjectId ? `Project: ${escapeHtml(state.scopeProjectId)} ▾` : 'Projects ▾'}
           </button>
           <div class="filter-dropdown-menu ${f.projectMenuOpen ? '' : 'hidden'}" id="projectDropdownMenu">
             <input type="search" class="glass-input" id="projectDropdownSearch" placeholder="Search projects..." value="${escapeHtml(
@@ -1120,47 +1160,62 @@ function renderTasksView(container) {
           </div>
         </div>
 
-        <!-- Group by Tag Button -->
-        <button type="button" class="pill-tab ${f.groupBy === 'tag' ? 'active' : ''}" id="groupByTagBtn">
-          ${f.groupBy === 'tag' ? 'Grouped: Tag ✓' : 'Group by: Tag'}
-        </button>
+        ${restTabs
+          .map(
+            ([id, label]) =>
+              `<button class="pill-tab ${f.tab === id ? 'active' : ''}" data-t-tab="${id}">${label}</button>`
+          )
+          .join('')}
       </div>
 
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-        <select class="glass-select" id="taskPrioFilter" style="width:auto;padding:5px 9px;font-size:12px;min-height:30px;">
-          <option value="all" ${f.priority === 'all' ? 'selected' : ''}>All priorities</option>
-          <option value="high" ${f.priority === 'high' ? 'selected' : ''}>High</option>
-          <option value="medium" ${f.priority === 'medium' ? 'selected' : ''}>Medium</option>
-          <option value="low" ${f.priority === 'low' ? 'selected' : ''}>Low</option>
-        </select>
-        <select class="glass-select" id="taskSortSelect" style="width:auto;padding:5px 9px;font-size:12px;min-height:30px;">
-          <option value="smart" ${f.sort === 'smart' ? 'selected' : ''}>Sort: Smart</option>
-          <option value="date" ${f.sort === 'date' ? 'selected' : ''}>Sort: Due Date</option>
-          <option value="updated" ${f.sort === 'updated' ? 'selected' : ''}>Sort: Updated</option>
-        </select>
         <button class="btn btn-sm" id="tasksBulkImportBtn">Bulk Import</button>
         <button class="btn btn-sm" id="tasksPullTapDeckBtn">Pull TapDeck</button>
-        <button class="btn btn-ghost btn-sm" id="exportTasksJsonBtn" title="Download tasks.json">Export</button>
         <button class="btn btn-primary btn-sm" id="tasksNewBtn">+ New Task</button>
       </div>
     </div>
 
     <div class="glass-card panel-section">
-      ${
-        f.groupBy === 'tag'
-          ? renderTasksGroupedByTag(filtered)
-          : `<div class="task-list">${
-              filtered.map(renderTaskRowHtml).join('') || '<div class="empty-state">No tasks match these filters.</div>'
-            }</div>`
-      }
+      <!-- Clean Search Bar (Name / Date / Time) + Group By Selector -->
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-bottom:10px;border-bottom:1px solid var(--border-hairline);">
+        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:190px;" placeholder="Search tasks by name, date, or time..." value="${escapeHtml(
+          f.query || ''
+        )}" />
+        <select class="glass-select" id="taskGroupBySelect" aria-label="Group tasks by" style="width:auto;min-width:142px;">
+          <option value="none" ${f.groupBy === 'none' ? 'selected' : ''}>Group by: None</option>
+          <option value="tag" ${f.groupBy === 'tag' ? 'selected' : ''}>Group by: Tag</option>
+          <option value="project" ${f.groupBy === 'project' ? 'selected' : ''}>Group by: Project</option>
+        </select>
+      </div>
+
+      <div id="tasksListHost">
+        ${renderTasksListMarkup(filtered)}
+      </div>
     </div>
   `;
+
+  const listHost = container.querySelector('#tasksListHost');
+  const refreshListOnly = () => {
+    listHost.innerHTML = renderTasksListMarkup(getFilteredSortedTasks());
+    bindTaskRowEvents(listHost);
+  };
 
   container.querySelectorAll('[data-t-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.taskFilter.tab = btn.dataset.tTab;
       renderTasksView(container);
     });
+  });
+
+  // Search bar updates ONLY the task list so input focus is never lost while typing
+  container.querySelector('#taskSearchInput')?.addEventListener('input', (e) => {
+    state.taskFilter.query = e.target.value;
+    refreshListOnly();
+  });
+
+  container.querySelector('#taskGroupBySelect')?.addEventListener('change', (e) => {
+    state.taskFilter.groupBy = e.target.value;
+    refreshListOnly();
   });
 
   // Project searchable dropdown bindings
@@ -1218,29 +1273,11 @@ function renderTasksView(container) {
   }
   bindProjectPickers();
 
-  container.querySelector('#groupByTagBtn')?.addEventListener('click', () => {
-    state.taskFilter.groupBy = state.taskFilter.groupBy === 'tag' ? 'none' : 'tag';
-    renderTasksView(container);
-  });
-
-  container.querySelector('#taskPrioFilter')?.addEventListener('change', (e) => {
-    state.taskFilter.priority = e.target.value;
-    renderTasksView(container);
-  });
-  container.querySelector('#taskSortSelect')?.addEventListener('change', (e) => {
-    state.taskFilter.sort = e.target.value;
-    renderTasksView(container);
-  });
-
   container.querySelector('#tasksNewBtn')?.addEventListener('click', () => openTaskModal(null));
   container.querySelector('#tasksBulkImportBtn')?.addEventListener('click', () => openBulkImportModal());
   container.querySelector('#tasksPullTapDeckBtn')?.addEventListener('click', () => openTapDeckPullModal());
-  container.querySelector('#exportTasksJsonBtn')?.addEventListener('click', () => {
-    downloadJson('tasks.json', state.tasksDoc);
-    toast('Downloaded tasks.json');
-  });
 
-  bindTaskRowEvents(container);
+  bindTaskRowEvents(listHost);
 }
 
 function bindTaskRowEvents(container) {
