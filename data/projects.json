@@ -3,7 +3,7 @@
   "githubUsername": "ravvel12233",
   "hubRepo": "project_dashboard",
   "defaultBranch": "main",
-  "updatedAt": 1798311138713,
+  "updatedAt": 1798318172494,
   "projects": [
     {
       "id": "project_dashboard",
@@ -12,7 +12,7 @@
       "repo": "ravvel12233/project_dashboard",
       "status": "active",
       "pinned": true,
-      "category": "hub",
+      "category": "work",
       "language": "JavaScript",
       "liveUrl": "https://ravvel12233.github.io/project_dashboard/",
       "notes": "100% GitHub-powered work-only hub for repositories, work tasks, and AI code conversations.",
