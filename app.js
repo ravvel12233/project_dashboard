@@ -1,4 +1,5 @@
 import {
+  createGitHubRepo,
   deleteRepoFile,
   dispatchGitHubWorkflow,
   fetchGitHubRepos,
@@ -1435,6 +1436,7 @@ function renderProjectsView(container) {
         <input type="search" id="projectSearchInput" class="glass-input" style="width:210px;" placeholder="Search repositories&hellip;" aria-label="Search repositories" value="${escapeHtml(
           state.projectFilter.query
         )}" />
+        <button type="button" class="btn btn-primary btn-sm" id="projectsNewBtn">+&nbsp;New Project</button>
       </div>
     </div>
     <div class="projects-grid">
@@ -1473,6 +1475,8 @@ function renderProjectsView(container) {
     state.projectFilter.query = e.target.value;
     renderProjectsView(container);
   });
+
+  container.querySelector('#projectsNewBtn')?.addEventListener('click', () => openNewProjectModal());
 
   bindProjectCardEvents(container);
 }
@@ -3980,162 +3984,702 @@ function closeModal() {
   lastModalTriggerEl = null;
 }
 
+function sanitizeRepoSlug(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 100);
+}
+
+function openNewProjectModal() {
+  openQuickCaptureModal({ mode: 'project', existing: null });
+}
+
 function openTaskModal(existing) {
+  const mode = existing?.kind === 'idea' ? 'idea' : 'task';
+  openQuickCaptureModal({ mode, existing: existing || null });
+}
+
+function openQuickCaptureModal({ mode = 'task', existing = null } = {}) {
   const isEdit = Boolean(existing && existing.id);
+  let activeMode = isEdit ? (existing.kind === 'idea' ? 'idea' : 'task') : mode; // 'task' | 'idea' | 'project'
+
   const t = existing || {
-    kind: 'task',
+    kind: activeMode === 'idea' ? 'idea' : 'task',
     title: '',
     notes: '',
     projectId: state.scopeProjectId || '',
     tags: [],
-    status: 'todo',
+    status: activeMode === 'idea' ? 'idea' : 'todo',
     priority: 'medium',
     dateKey: '',
     dueHour: null,
     url: '',
   };
-  const projects = getTaskProjectOptions();
-  const timeVal =
+
+  const initialTimeVal =
     t.dueHour !== null && t.dueHour !== undefined && t.dueHour !== ''
       ? `${String(Math.floor(Number(t.dueHour))).padStart(2, '0')}:${String(
           Math.round((Number(t.dueHour) % 1) * 60)
         ).padStart(2, '0')}`
       : '';
 
-  const card = openModal(`
-    <div class="modal-header">
-      <h3>${isEdit ? 'Edit Task' : 'New Task / Idea'}</h3>
-      <button class="icon-btn" data-close-modal>✕</button>
-    </div>
-    <form id="taskModalForm" class="form-grid">
-      <div class="form-field full">
-        <label>Title</label>
-        <input type="text" class="glass-input" name="title" required value="${escapeHtml(t.title || '')}" placeholder="What needs to happen?" />
-      </div>
-      <div class="form-field">
-        <label>Type</label>
-        <select class="glass-select" name="kind">
-          <option value="task" ${t.kind !== 'idea' ? 'selected' : ''}>Task</option>
-          <option value="idea" ${t.kind === 'idea' ? 'selected' : ''}>Idea</option>
-        </select>
-      </div>
-      <div class="form-field">
-        <label>Project</label>
-        <select class="glass-select" name="projectId">
-          <option value="">None / General</option>
-          ${projects
-            .map(
-              (p) =>
-                `<option value="${escapeHtml(p.id)}" ${
-                  String(t.projectId || '').toLowerCase() === p.id.toLowerCase() ? 'selected' : ''
-                }>${escapeHtml(p.name)}</option>`
-            )
-            .join('')}
-        </select>
-      </div>
-      <div class="form-field">
-        <label>Status</label>
-        <select class="glass-select" name="status">
-          <option value="todo" ${t.status === 'todo' || !t.status ? 'selected' : ''}>To Do</option>
-          <option value="in_progress" ${t.status === 'in_progress' ? 'selected' : ''}>In Progress</option>
-          <option value="idea" ${t.status === 'idea' ? 'selected' : ''}>Ideas</option>
-          <option value="hold" ${t.status === 'hold' || t.onHold ? 'selected' : ''}>Hold</option>
-          <option value="done" ${t.done || t.status === 'done' || t.status === 'closed' ? 'selected' : ''}>Closed</option>
-        </select>
-      </div>
-      <div class="form-field">
-        <label>Priority</label>
-        <select class="glass-select" name="priority">
-          <option value="high" ${t.priority === 'high' ? 'selected' : ''}>High</option>
-          <option value="medium" ${t.priority === 'medium' ? 'selected' : ''}>Medium</option>
-          <option value="low" ${t.priority === 'low' ? 'selected' : ''}>Low</option>
-          <option value="none" ${t.priority === 'none' ? 'selected' : ''}>None</option>
-        </select>
-      </div>
-      <div class="form-field">
-        <label>Due Date</label>
-        <input type="date" class="glass-input" name="dateKey" value="${escapeHtml(t.dateKey || '')}" />
-      </div>
-      <div class="form-field">
-        <label>Time (optional)</label>
-        <input type="time" class="glass-input" name="dueTime" value="${escapeHtml(timeVal)}" />
-      </div>
-      <div class="form-field full">
-        <label>Tags (comma separated)</label>
-        <input type="text" class="glass-input" name="tags" value="${escapeHtml((t.tags || []).join(', '))}" placeholder="ui, bugfix, launch" />
-      </div>
-      <div class="form-field full">
-        <label>Reference URL (optional)</label>
-        <input type="url" class="glass-input" name="url" value="${escapeHtml(t.url || '')}" placeholder="https://github.com/..." />
-      </div>
-      <div class="form-field full">
-        <label>Notes</label>
-        <textarea class="glass-textarea" name="notes" placeholder="Context, steps, or acceptance notes...">${escapeHtml(t.notes || '')}</textarea>
-      </div>
-      <div class="modal-footer full" style="grid-column:1/-1;">
-        ${isEdit ? '<button type="button" class="btn btn-danger btn-sm" id="deleteTaskBtn" style="margin-right:auto;">Delete</button>' : ''}
-        ${isEdit ? '<button type="button" class="btn btn-sm" id="modalPushTapDeckBtn">Push to TapDeck</button>' : ''}
-        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
-        <button type="submit" class="btn btn-primary btn-sm">Save</button>
-      </div>
-    </form>
-  `);
+  const draft = {
+    // Task / Idea fields
+    title: t.title || '',
+    notes: t.notes || '',
+    projectId: t.projectId || '',
+    status: isEdit
+      ? getTaskStatusKey(t)
+      : activeMode === 'idea'
+      ? 'idea'
+      : 'todo',
+    priority: String(t.priority || 'medium').toLowerCase(),
+    scheduled: Boolean(t.dateKey),
+    dateKey: t.dateKey || '',
+    dueTime: initialTimeVal,
+    tagsStr: (t.tags || []).join(', '),
+    url: t.url || '',
+    detailsOpen: Boolean(t.url),
+    // Project fields
+    repoName: '',
+    repoDesc: '',
+    isPrivate: true,
+    autoInit: true,
+    pinned: true,
+    projStatus: 'active',
+    projTagsStr: '',
+    projTitle: '',
+    projLiveUrl: '',
+    projDetailsOpen: false,
+    projError: '',
+    projBusy: false,
+  };
 
-  card.querySelector('#taskModalForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    const dueTime = String(fd.get('dueTime') || '').trim();
-    let dueHour = null;
-    if (dueTime && dueTime.includes(':')) {
-      const [h, m] = dueTime.split(':').map(Number);
-      if (Number.isFinite(h)) dueHour = h + (Number.isFinite(m) ? m / 60 : 0);
-    }
-    const status = fd.get('status');
-    const tags = String(fd.get('tags') || '')
-      .split(',')
-      .map((s) => s.trim().replace(/^#/, ''))
-      .filter(Boolean);
+  const offsetDateStr = (days) => {
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const nextWeekendStr = () => {
+    const d = new Date();
+    const day = d.getDay();
+    const add = day === 6 ? 7 : (6 - day + 7) % 7 || 6;
+    return offsetDateStr(add);
+  };
 
-    const now = Date.now();
-    const record = {
-      id: isEdit ? t.id : `rem_${todayKey().replace(/-/g, '')}_${now.toString(36).slice(-4)}`,
-      kind: fd.get('kind'),
-      title: String(fd.get('title') || '').trim(),
-      notes: String(fd.get('notes') || '').trim(),
-      projectId: String(fd.get('projectId') || ''),
-      tags,
-      status,
-      priority: fd.get('priority'),
-      dateKey: String(fd.get('dateKey') || '') || null,
-      dueHour,
-      done: status === 'done' || status === 'closed',
-      onHold: status === 'hold',
-      url: String(fd.get('url') || '').trim(),
-      createdAt: isEdit ? t.createdAt || now : now,
-      updatedAt: now,
-    };
+  const quickDates = [
+    { label: 'Today', val: offsetDateStr(0) },
+    { label: 'Tomorrow', val: offsetDateStr(1) },
+    { label: 'Weekend', val: nextWeekendStr() },
+    { label: 'Next Week', val: offsetDateStr(7) },
+  ];
+  const quickTimes = ['09:00', '13:00', '18:00', '21:00'];
 
-    if (isEdit) {
-      const idx = state.tasksDoc.items.findIndex((x) => x.id === t.id);
-      if (idx >= 0) state.tasksDoc.items[idx] = record;
+  const statusMetaList = [
+    { value: 'todo', label: 'To Do', dotColor: '#34d399' },
+    { value: 'in_progress', label: 'In Progress', dotColor: '#38bdf8' },
+    { value: 'idea', label: 'Ideas', dotColor: '#a78bfa' },
+    { value: 'hold', label: 'Hold', dotColor: '#fbbf24' },
+    { value: 'closed', label: 'Closed', dotColor: '#64748b' },
+  ];
+  const projStatusList = [
+    { value: 'auto', label: 'Auto (from tasks)', dotColor: '#94a3b8' },
+    { value: 'active', label: 'Active', dotColor: PROJECT_STATUS_META.active.color },
+    { value: 'in_progress', label: 'In Progress', dotColor: PROJECT_STATUS_META.in_progress.color },
+    { value: 'planning', label: 'Planning', dotColor: PROJECT_STATUS_META.planning.color },
+    { value: 'hold', label: 'Hold', dotColor: PROJECT_STATUS_META.hold.color },
+  ];
+  const priorityCaptions = {
+    none: 'No priority assigned',
+    low: 'Low priority · background work',
+    medium: 'Standard priority',
+    high: 'High priority · surfaced at top',
+  };
+
+  const card = openModal('<div id="qcModalRoot"></div>');
+
+  const renderContent = (focusTarget = '') => {
+    const owner = state.settings.githubUsername || state.settings.owner || 'github';
+    const hasPat = Boolean(state.settings.token);
+    const projects = getTaskProjectOptions();
+    const curStatusObj = statusMetaList.find((s) => s.value === draft.status) || statusMetaList[0];
+    const curProjStatusObj = projStatusList.find((s) => s.value === draft.projStatus) || projStatusList[1];
+    const projDot = draft.projectId ? getProjectStatusMeta(draft.projectId).color : '#64748b';
+    const slug = sanitizeRepoSlug(draft.repoName);
+
+    const headerTitle = isEdit ? 'Edit Task' : activeMode === 'project' ? 'New GitHub Project' : 'Quick Capture';
+
+    card.innerHTML = `
+      <div class="modal-header qc-modal-head">
+        <div class="qc-head-left">
+          <span class="qc-head-icon" aria-hidden="true">${activeMode === 'project' ? '📦' : '⚡'}</span>
+          <h3 class="qc-head-title" id="activeModalTitle">${escapeHtml(headerTitle)}</h3>
+          ${!isEdit ? '<span class="qc-kbd">Alt+N</span>' : ''}
+        </div>
+        <button type="button" class="qc-close-btn" data-close-modal aria-label="Close modal">✕</button>
+      </div>
+
+      <!-- TapDeck-Style Top Segmented Mode Switcher -->
+      <div class="qc-seg-track" role="tablist" aria-label="Capture type">
+        <button type="button" role="tab" aria-selected="${activeMode === 'task'}" class="qc-seg-btn ${activeMode === 'task' ? 'active' : ''}" data-qc-mode="task">Task</button>
+        <button type="button" role="tab" aria-selected="${activeMode === 'idea'}" class="qc-seg-btn ${activeMode === 'idea' ? 'active' : ''}" data-qc-mode="idea">Idea</button>
+        ${
+          !isEdit
+            ? `<button type="button" role="tab" aria-selected="${activeMode === 'project'}" class="qc-seg-btn ${activeMode === 'project' ? 'active' : ''}" data-qc-mode="project">Project</button>`
+            : ''
+        }
+      </div>
+
+      ${
+        activeMode === 'project'
+          ? `
+      <form id="qcProjectForm" class="qc-form">
+        <!-- Cluster 1: Repository Name + Description -->
+        <div class="qc-cluster">
+          <input type="text" class="qc-title-input" id="qcRepoName" required value="${escapeHtml(draft.repoName)}" placeholder="Repository name (e.g. ai-assistant)" autocomplete="off" />
+          <div class="qc-slug-hint">
+            <span>GitHub:</span>
+            <strong id="qcSlugPreview">github.com/${escapeHtml(owner)}/${escapeHtml(slug || 'repo-name')}</strong>
+          </div>
+          <textarea class="qc-notes-input" id="qcRepoDesc" placeholder="Short description (optional)&hellip;">${escapeHtml(draft.repoDesc)}</textarea>
+        </div>
+
+        <!-- Cluster 2: Visibility + Repository Setup Switches -->
+        <div class="qc-cluster">
+          <div class="qc-seg-block">
+            <div class="qc-seg-track compact" role="group" aria-label="Repository visibility">
+              <button type="button" class="qc-seg-btn ${draft.isPrivate ? 'active' : ''}" data-qc-vis="private">🔒 Private</button>
+              <button type="button" class="qc-seg-btn ${!draft.isPrivate ? 'active' : ''}" data-qc-vis="public">🌐 Public</button>
+            </div>
+            <div class="qc-seg-caption">${
+              draft.isPrivate
+                ? 'Only you and invited collaborators can access this repository'
+                : 'Anyone on GitHub can view this repository'
+            }</div>
+          </div>
+          <div class="qc-row">
+            <div class="qc-row-left">
+              <span class="qc-row-label">Initialize with README</span>
+              <span class="qc-row-sub">Creates default main branch immediately</span>
+            </div>
+            <button type="button" role="switch" aria-checked="${draft.autoInit}" class="ios-switch ${draft.autoInit ? 'on' : ''}" id="qcAutoInitSwitch" aria-label="Initialize with README"></button>
+          </div>
+          <div class="qc-row">
+            <div class="qc-row-left">
+              <span class="qc-row-label">Pin to Home &amp; Sidebar</span>
+              <span class="qc-row-sub">Keep quick access in navigation</span>
+            </div>
+            <button type="button" role="switch" aria-checked="${draft.pinned}" class="ios-switch ${draft.pinned ? 'on' : ''}" id="qcPinnedSwitch" aria-label="Pin to Home and Sidebar"></button>
+          </div>
+        </div>
+
+        <!-- Cluster 3: Dashboard Properties (Own Row Each) -->
+        <div class="qc-cluster">
+          <div class="qc-row">
+            <span class="qc-row-label">Initial Status</span>
+            <button type="button" class="qc-row-val" id="qcProjStatusBtn" aria-haspopup="menu" aria-expanded="false">
+              <span class="lang-dot" style="background:${curProjStatusObj.dotColor};width:7px;height:7px;" aria-hidden="true"></span>
+              <span class="qc-row-val-text">${escapeHtml(curProjStatusObj.label)}</span>
+              <span class="badge-caret" aria-hidden="true">▾</span>
+            </button>
+          </div>
+          <div class="qc-row">
+            <label class="qc-row-label" for="qcProjTags">Tags</label>
+            <input type="text" class="qc-row-inline-input" id="qcProjTags" value="${escapeHtml(draft.projTagsStr)}" placeholder="web, ai, tool" />
+          </div>
+        </div>
+
+        <!-- Cluster 4: Collapsible Details -->
+        <div class="qc-cluster">
+          <button type="button" class="qc-row qc-row-clickable" id="qcProjDetailsToggle" aria-expanded="${draft.projDetailsOpen}">
+            <span class="qc-row-label">Details</span>
+            <span class="qc-details-chevron ${draft.projDetailsOpen ? 'open' : ''}" aria-hidden="true">›</span>
+          </button>
+          ${
+            draft.projDetailsOpen
+              ? `
+          <div class="qc-row">
+            <label class="qc-row-label" for="qcProjTitle">Display Title</label>
+            <input type="text" class="qc-row-inline-input" id="qcProjTitle" value="${escapeHtml(draft.projTitle)}" placeholder="Friendly name (optional)" />
+          </div>
+          <div class="qc-row">
+            <label class="qc-row-label" for="qcProjLiveUrl">Live URL</label>
+            <input type="url" class="qc-row-inline-input" id="qcProjLiveUrl" value="${escapeHtml(draft.projLiveUrl)}" placeholder="https://..." />
+          </div>`
+              : ''
+          }
+        </div>
+
+        ${
+          draft.projError
+            ? `
+        <div class="qc-notice err">
+          <span>${escapeHtml(draft.projError)}</span>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-xs" id="qcOpenSettingsBtn">Settings</button>
+            <a class="btn btn-xs" href="https://github.com/new?name=${encodeURIComponent(slug)}&description=${encodeURIComponent(draft.repoDesc)}&visibility=${draft.isPrivate ? 'private' : 'public'}" target="_blank" rel="noopener">GitHub.com&nbsp;↗</a>
+          </div>
+        </div>`
+            : !hasPat
+            ? `
+        <div class="qc-notice warn">
+          <span>Connect a GitHub PAT to create repos directly from here.</span>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-xs" id="qcOpenSettingsBtn">Settings</button>
+            <a class="btn btn-xs" href="https://github.com/new?name=${encodeURIComponent(slug)}&description=${encodeURIComponent(draft.repoDesc)}&visibility=${draft.isPrivate ? 'private' : 'public'}" target="_blank" rel="noopener">GitHub.com&nbsp;↗</a>
+          </div>
+        </div>`
+            : `
+        <div class="qc-notice">
+          <span>Connected as <strong>@${escapeHtml(owner)}</strong> · Creates live repository on GitHub</span>
+        </div>`
+        }
+
+        <div class="qc-footer">
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-accent-pill btn-sm" id="qcCreateRepoBtn" ${draft.projBusy ? 'disabled' : ''}>
+            ${draft.projBusy ? 'Creating on GitHub…' : 'Create Project on GitHub'}
+          </button>
+        </div>
+      </form>`
+          : `
+      <form id="qcTaskForm" class="qc-form">
+        <!-- Cluster 1: Title + Notes -->
+        <div class="qc-cluster">
+          <input type="text" class="qc-title-input" id="qcTaskTitle" required value="${escapeHtml(draft.title)}" placeholder="${
+            activeMode === 'idea' ? 'Capture a work idea…' : 'What needs to happen?'
+          }" />
+          <textarea class="qc-notes-input" id="qcTaskNotes" placeholder="Notes (optional)&hellip;">${escapeHtml(draft.notes)}</textarea>
+        </div>
+
+        <!-- Cluster 2: Schedule (Toggle + Quick Date/Time Chips + Custom Picker) -->
+        <div class="qc-cluster">
+          <div class="qc-row">
+            <div class="qc-row-left">
+              <span class="qc-row-label">
+                <span aria-hidden="true">📅</span>
+                <span>${
+                  draft.scheduled && draft.dateKey
+                    ? `Scheduled · ${escapeHtml(draft.dateKey)}${draft.dueTime ? ` ${escapeHtml(draft.dueTime)}` : ''}`
+                    : 'No Date · Flexible'
+                }</span>
+              </span>
+              <span class="qc-row-sub">${
+                draft.scheduled && draft.dateKey ? 'Due date & schedule active' : 'Stays unscheduled until set'
+              }</span>
+            </div>
+            <button type="button" role="switch" aria-checked="${draft.scheduled}" class="ios-switch ${draft.scheduled ? 'on' : ''}" id="qcScheduleSwitch" aria-label="Toggle schedule"></button>
+          </div>
+          <div class="qc-chip-rows">
+            <div class="qc-chip-line">
+              <span class="qc-chip-label">Date</span>
+              <div class="qc-chip-group">
+                ${quickDates
+                  .map(
+                    (qd) =>
+                      `<button type="button" class="qc-chip ${draft.scheduled && draft.dateKey === qd.val ? 'active' : ''}" data-qc-date="${qd.val}">${qd.label}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+            <div class="qc-chip-line">
+              <span class="qc-chip-label">Time</span>
+              <div class="qc-chip-group">
+                ${quickTimes
+                  .map(
+                    (qt) =>
+                      `<button type="button" class="qc-chip mono ${draft.scheduled && draft.dueTime === qt ? 'active' : ''}" data-qc-time="${qt}">${qt}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+            ${
+              draft.scheduled
+                ? `
+            <div class="qc-custom-dt-row">
+              <input type="date" class="glass-input" id="qcCustomDate" value="${escapeHtml(draft.dateKey)}" aria-label="Custom due date" />
+              <input type="time" class="glass-input" id="qcCustomTime" value="${escapeHtml(draft.dueTime)}" aria-label="Custom due time" />
+            </div>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <!-- Cluster 3: Priority + Dedicated Rows for Project, Status, Tags -->
+        <div class="qc-cluster">
+          <div class="qc-seg-block">
+            <div class="qc-seg-track compact" role="group" aria-label="Priority">
+              ${[
+                ['none', 'None', '#64748b'],
+                ['low', 'Low', '#38bdf8'],
+                ['medium', 'Medium', '#fbbf24'],
+                ['high', 'High', '#fb7185'],
+              ]
+                .map(
+                  ([val, label, dot]) => `
+                <button type="button" class="qc-seg-btn ${draft.priority === val ? 'active' : ''}" data-qc-prio="${val}">
+                  <span class="lang-dot" style="background:${dot};width:6px;height:6px;" aria-hidden="true"></span>
+                  <span>${label}</span>
+                </button>`
+                )
+                .join('')}
+            </div>
+            <div class="qc-seg-caption">${escapeHtml(priorityCaptions[draft.priority] || priorityCaptions.medium)}</div>
+          </div>
+
+          <div class="qc-row">
+            <span class="qc-row-label">Project</span>
+            <button type="button" class="qc-row-val" id="qcProjectBtn" aria-haspopup="menu" aria-expanded="false">
+              <span class="lang-dot" style="background:${projDot};width:7px;height:7px;" aria-hidden="true"></span>
+              <span class="qc-row-val-text">${escapeHtml(draft.projectId || 'None / General')}</span>
+              <span class="badge-caret" aria-hidden="true">▾</span>
+            </button>
+          </div>
+
+          <div class="qc-row">
+            <span class="qc-row-label">Status</span>
+            <button type="button" class="qc-row-val" id="qcStatusBtn" aria-haspopup="menu" aria-expanded="false">
+              <span class="lang-dot" style="background:${curStatusObj.dotColor};width:7px;height:7px;" aria-hidden="true"></span>
+              <span class="qc-row-val-text">${escapeHtml(curStatusObj.label)}</span>
+              <span class="badge-caret" aria-hidden="true">▾</span>
+            </button>
+          </div>
+
+          <div class="qc-row">
+            <label class="qc-row-label" for="qcTagsInput">Tags</label>
+            <input type="text" class="qc-row-inline-input" id="qcTagsInput" value="${escapeHtml(draft.tagsStr)}" placeholder="ui, bugfix, launch" />
+          </div>
+        </div>
+
+        <!-- Cluster 4: Collapsible Details (Reference URL) -->
+        <div class="qc-cluster">
+          <button type="button" class="qc-row qc-row-clickable" id="qcDetailsToggle" aria-expanded="${draft.detailsOpen}">
+            <span class="qc-row-label">Details</span>
+            <span class="qc-details-chevron ${draft.detailsOpen ? 'open' : ''}" aria-hidden="true">›</span>
+          </button>
+          ${
+            draft.detailsOpen
+              ? `
+          <div class="qc-row">
+            <label class="qc-row-label" for="qcUrlInput">Reference URL</label>
+            <input type="url" class="qc-row-inline-input" id="qcUrlInput" value="${escapeHtml(draft.url)}" placeholder="https://github.com/..." />
+          </div>`
+              : ''
+          }
+        </div>
+
+        <div class="qc-footer">
+          ${isEdit ? '<button type="button" class="btn btn-danger btn-sm" id="deleteTaskBtn" style="margin-right:auto;">Delete</button>' : ''}
+          ${isEdit ? '<button type="button" class="btn btn-sm" id="modalPushTapDeckBtn">Push to TapDeck</button>' : ''}
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-accent-pill btn-sm">${
+            isEdit ? 'Save Changes' : activeMode === 'idea' ? 'Add Idea' : 'Add Task'
+          }</button>
+        </div>
+      </form>`
+      }
+    `;
+
+    bindModalCloseButtons(card);
+
+    // Top mode switcher
+    card.querySelectorAll('[data-qc-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.qcMode;
+        if (nextMode === activeMode) return;
+        activeMode = nextMode;
+        if (activeMode === 'idea' && draft.status === 'todo') draft.status = 'idea';
+        else if (activeMode === 'task' && draft.status === 'idea') draft.status = 'todo';
+        renderContent(activeMode === 'project' ? '#qcRepoName' : '#qcTaskTitle');
+      });
+    });
+
+    if (activeMode === 'project') {
+      const repoNameInp = card.querySelector('#qcRepoName');
+      const slugEl = card.querySelector('#qcSlugPreview');
+      repoNameInp?.addEventListener('input', () => {
+        draft.repoName = repoNameInp.value;
+        draft.projError = '';
+        if (slugEl) slugEl.textContent = `github.com/${owner}/${sanitizeRepoSlug(draft.repoName) || 'repo-name'}`;
+      });
+      card.querySelector('#qcRepoDesc')?.addEventListener('input', (e) => {
+        draft.repoDesc = e.target.value;
+      });
+      card.querySelectorAll('[data-qc-vis]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          draft.isPrivate = btn.dataset.qcVis === 'private';
+          renderContent();
+        });
+      });
+      card.querySelector('#qcAutoInitSwitch')?.addEventListener('click', () => {
+        draft.autoInit = !draft.autoInit;
+        renderContent();
+      });
+      card.querySelector('#qcPinnedSwitch')?.addEventListener('click', () => {
+        draft.pinned = !draft.pinned;
+        renderContent();
+      });
+      card.querySelector('#qcProjStatusBtn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openPopoverMenu({
+          anchorEl: e.currentTarget,
+          title: 'Initial Status',
+          items: projStatusList,
+          currentValue: draft.projStatus,
+          width: 210,
+          onSelect: (val) => {
+            draft.projStatus = val;
+            renderContent();
+          },
+        });
+      });
+      card.querySelector('#qcProjTags')?.addEventListener('input', (e) => {
+        draft.projTagsStr = e.target.value;
+      });
+      card.querySelector('#qcProjDetailsToggle')?.addEventListener('click', () => {
+        draft.projDetailsOpen = !draft.projDetailsOpen;
+        renderContent();
+      });
+      card.querySelector('#qcProjTitle')?.addEventListener('input', (e) => {
+        draft.projTitle = e.target.value;
+      });
+      card.querySelector('#qcProjLiveUrl')?.addEventListener('input', (e) => {
+        draft.projLiveUrl = e.target.value;
+      });
+      card.querySelector('#qcOpenSettingsBtn')?.addEventListener('click', () => {
+        closeModal();
+        openSettingsModal('github');
+      });
+
+      card.querySelector('#qcProjectForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const repoSlug = sanitizeRepoSlug(draft.repoName);
+        if (!repoSlug) {
+          draft.projError = 'Enter a valid repository name (letters, numbers, hyphens).';
+          renderContent('#qcRepoName');
+          return;
+        }
+        if (!state.settings.token) {
+          draft.projError = 'Add a GitHub PAT in Settings (with repo scope or Administration: Read & Write) to create repositories directly.';
+          renderContent();
+          return;
+        }
+
+        draft.projBusy = true;
+        draft.projError = '';
+        renderContent();
+
+        try {
+          const created = await createGitHubRepo({
+            name: repoSlug,
+            description: draft.repoDesc,
+            isPrivate: draft.isPrivate,
+            autoInit: draft.autoInit,
+            homepage: draft.projLiveUrl,
+            token: state.settings.token,
+          });
+
+          state.liveRepos = [
+            created,
+            ...(state.liveRepos || []).filter((r) => r.name.toLowerCase() !== created.name.toLowerCase()),
+          ];
+          state.repoSyncSource = 'github-auth';
+
+          const parsedTags = draft.projTagsStr
+            .split(',')
+            .map((s) => s.trim().replace(/^#+/, ''))
+            .filter(Boolean);
+
+          upsertProjectEntry({
+            id: created.name,
+            name: created.name,
+            title: draft.projTitle.trim() || created.name,
+            repo: created.fullName,
+            status: draft.projStatus || 'active',
+            liveUrl: draft.projLiveUrl.trim(),
+            language: created.language || '',
+            notes: draft.repoDesc.trim(),
+            tags: parsedTags,
+            pinned: draft.pinned,
+          });
+
+          closeModal();
+          setView('projects');
+          toast(`Created GitHub repo ${created.fullName}!`);
+          await saveProjects(`Add newly created GitHub project: ${created.name}`);
+        } catch (err) {
+          draft.projBusy = false;
+          draft.projError =
+            err.status === 403
+              ? `GitHub denied repo creation (403): ${err.message}. Your PAT needs "repo" scope (classic) or Account "Administration: Read & Write" (fine-grained).`
+              : err.message || 'Could not create GitHub repository.';
+          renderContent();
+        }
+      });
     } else {
-      state.tasksDoc.items = [record, ...(state.tasksDoc.items || [])];
+      card.querySelector('#qcTaskTitle')?.addEventListener('input', (e) => {
+        draft.title = e.target.value;
+      });
+      card.querySelector('#qcTaskNotes')?.addEventListener('input', (e) => {
+        draft.notes = e.target.value;
+      });
+      card.querySelector('#qcScheduleSwitch')?.addEventListener('click', () => {
+        draft.scheduled = !draft.scheduled;
+        if (draft.scheduled && !draft.dateKey) draft.dateKey = offsetDateStr(0);
+        if (!draft.scheduled) {
+          draft.dateKey = '';
+          draft.dueTime = '';
+        }
+        renderContent();
+      });
+      card.querySelectorAll('[data-qc-date]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          draft.scheduled = true;
+          draft.dateKey = btn.dataset.qcDate;
+          renderContent();
+        });
+      });
+      card.querySelectorAll('[data-qc-time]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          draft.scheduled = true;
+          if (!draft.dateKey) draft.dateKey = offsetDateStr(0);
+          draft.dueTime = draft.dueTime === btn.dataset.qcTime ? '' : btn.dataset.qcTime;
+          renderContent();
+        });
+      });
+      card.querySelector('#qcCustomDate')?.addEventListener('change', (e) => {
+        draft.dateKey = e.target.value;
+        draft.scheduled = Boolean(draft.dateKey);
+        renderContent();
+      });
+      card.querySelector('#qcCustomTime')?.addEventListener('change', (e) => {
+        draft.dueTime = e.target.value;
+        if (draft.dueTime && !draft.dateKey) draft.dateKey = offsetDateStr(0);
+        renderContent();
+      });
+      card.querySelectorAll('[data-qc-prio]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          draft.priority = btn.dataset.qcPrio;
+          renderContent();
+        });
+      });
+      card.querySelector('#qcProjectBtn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openPopoverMenu({
+          anchorEl: e.currentTarget,
+          title: 'Project',
+          searchable: true,
+          items: [
+            { value: '', label: 'None / General', dotColor: '#64748b' },
+            ...projects.map((p) => ({
+              value: p.id,
+              label: p.name,
+              dotColor: getProjectStatusMeta(p.id).color,
+            })),
+          ],
+          currentValue: draft.projectId,
+          width: 236,
+          onSelect: (val) => {
+            draft.projectId = val;
+            renderContent();
+          },
+        });
+      });
+      card.querySelector('#qcStatusBtn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openPopoverMenu({
+          anchorEl: e.currentTarget,
+          title: 'Status',
+          items: statusMetaList,
+          currentValue: draft.status,
+          width: 200,
+          onSelect: (val) => {
+            draft.status = val;
+            if (val === 'idea') activeMode = 'idea';
+            renderContent();
+          },
+        });
+      });
+      card.querySelector('#qcTagsInput')?.addEventListener('input', (e) => {
+        draft.tagsStr = e.target.value;
+      });
+      card.querySelector('#qcDetailsToggle')?.addEventListener('click', () => {
+        draft.detailsOpen = !draft.detailsOpen;
+        renderContent(draft.detailsOpen ? '#qcUrlInput' : '');
+      });
+      card.querySelector('#qcUrlInput')?.addEventListener('input', (e) => {
+        draft.url = e.target.value;
+      });
+
+      card.querySelector('#qcTaskForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const cleanTitle = draft.title.trim();
+        if (!cleanTitle) {
+          card.querySelector('#qcTaskTitle')?.focus();
+          return;
+        }
+        let dueHour = null;
+        if (draft.scheduled && draft.dateKey && draft.dueTime && draft.dueTime.includes(':')) {
+          const [h, m] = draft.dueTime.split(':').map(Number);
+          if (Number.isFinite(h)) dueHour = Number((h + (Number.isFinite(m) ? m / 60 : 0)).toFixed(2));
+        }
+        const tags = draft.tagsStr
+          .split(',')
+          .map((s) => s.trim().replace(/^#+/, ''))
+          .filter(Boolean);
+
+        const isClosed = draft.status === 'closed' || draft.status === 'done';
+        const now = Date.now();
+        const record = {
+          id: isEdit ? t.id : `rem_${todayKey().replace(/-/g, '')}_${now.toString(36).slice(-4)}`,
+          kind: activeMode === 'idea' || draft.status === 'idea' ? 'idea' : 'task',
+          title: cleanTitle,
+          notes: draft.notes.trim(),
+          projectId: draft.projectId || '',
+          tags,
+          status: isClosed ? 'done' : draft.status,
+          priority: draft.priority || 'medium',
+          dateKey: draft.scheduled && draft.dateKey ? draft.dateKey : null,
+          dueHour,
+          done: isClosed,
+          onHold: draft.status === 'hold',
+          url: draft.url.trim(),
+          createdAt: isEdit ? t.createdAt || now : now,
+          updatedAt: now,
+        };
+
+        if (isEdit) {
+          const idx = state.tasksDoc.items.findIndex((x) => x.id === t.id);
+          if (idx >= 0) state.tasksDoc.items[idx] = record;
+        } else {
+          state.tasksDoc.items = [record, ...(state.tasksDoc.items || [])];
+        }
+        closeModal();
+        renderAll();
+        await saveTasks(`${isEdit ? 'Update' : 'Add'} ${record.kind}: ${record.title}`);
+      });
+
+      card.querySelector('#deleteTaskBtn')?.addEventListener('click', async () => {
+        state.tasksDoc.items = state.tasksDoc.items.filter((x) => x.id !== t.id);
+        closeModal();
+        renderAll();
+        await saveTasks(`Delete task: ${t.title}`);
+      });
+
+      card.querySelector('#modalPushTapDeckBtn')?.addEventListener('click', () => {
+        openPushToTapDeckModal(t);
+      });
     }
-    closeModal();
-    renderAll();
-    await saveTasks(`${isEdit ? 'Update' : 'Add'} ${record.kind}: ${record.title}`);
-  });
 
-  card.querySelector('#deleteTaskBtn')?.addEventListener('click', async () => {
-    state.tasksDoc.items = state.tasksDoc.items.filter((x) => x.id !== t.id);
-    closeModal();
-    renderAll();
-    await saveTasks(`Delete task: ${t.title}`);
-  });
+    if (focusTarget) {
+      setTimeout(() => card.querySelector(focusTarget)?.focus(), 10);
+    }
+  };
 
-  card.querySelector('#modalPushTapDeckBtn')?.addEventListener('click', () => {
-    openPushToTapDeckModal(t);
-  });
+  renderContent(activeMode === 'project' ? '#qcRepoName' : '#qcTaskTitle');
 }
 
 function openBulkImportModal() {
@@ -5184,6 +5728,9 @@ function wireGlobalEvents() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openCommandPalette();
+    } else if (e.altKey && e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      openQuickCaptureModal({ mode: state.view === 'projects' ? 'project' : 'task' });
     } else if (e.key === 'Escape') {
       const pop = document.getElementById('globalPopoverMenu');
       if (pop && !pop.classList.contains('hidden')) {

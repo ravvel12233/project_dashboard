@@ -270,3 +270,70 @@ export async function dispatchGitHubWorkflow({ owner, repo, workflowFile, ref = 
   }
   return { ok: true };
 }
+
+export async function createGitHubRepo({
+  name,
+  description = '',
+  isPrivate = true,
+  autoInit = true,
+  homepage = '',
+  token,
+}) {
+  if (!token) {
+    throw new Error('GitHub PAT required to create repositories. Connect one in Settings (needs repo scope or Administration: Read & Write).');
+  }
+  const cleanName = String(name || '').trim();
+  if (!cleanName) throw new Error('Repository name is required.');
+
+  const payload = {
+    name: cleanName,
+    description: String(description || '').trim(),
+    private: Boolean(isPrivate),
+    auto_init: Boolean(autoInit),
+  };
+  if (homepage && String(homepage).trim()) {
+    payload.homepage = String(homepage).trim();
+  }
+
+  const res = await fetch(`${GITHUB_API}/user/repos`, {
+    method: 'POST',
+    headers: {
+      ...buildHeaders(token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const detail = data.errors?.[0]?.message || data.message || `GitHub repo creation failed (${res.status})`;
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
+  }
+
+  // Invalidate repo cache so next fetch includes the newly created repo
+  try {
+    localStorage.removeItem(REPO_CACHE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+
+  return {
+    id: data.name,
+    name: data.name,
+    fullName: data.full_name,
+    description: data.description || '',
+    htmlUrl: data.html_url,
+    homepage: data.homepage || '',
+    language: data.language || '',
+    stars: data.stargazers_count || 0,
+    forks: data.forks_count || 0,
+    openIssues: data.open_issues_count || 0,
+    private: Boolean(data.private),
+    archived: Boolean(data.archived),
+    defaultBranch: data.default_branch || 'main',
+    pushedAt: data.pushed_at || data.updated_at || new Date().toISOString(),
+    topics: Array.isArray(data.topics) ? data.topics : [],
+  };
+}
