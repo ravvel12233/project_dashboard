@@ -79,7 +79,9 @@ const state = {
     query: '',
     status: 'active', // 'active' | 'overdue' | 'done' | 'all'
     type: 'all', // 'all' | 'task' | 'idea'
-    groupBy: 'none',
+    groupBy: loadUiPrefs().taskGroupBy || 'none', // 'none' | 'tag' | 'project'
+    layout: loadUiPrefs().taskLayout || 'list', // 'list' | 'cards' | 'table' | 'board'
+    collapsedGroups: new Set(),
     openMenu: null, // 'status' | 'type' | 'project' | null
     projectSearch: '',
   },
@@ -1003,67 +1005,195 @@ function renderTaskRowHtml(t) {
   `;
 }
 
-function renderTasksGroupedByTag(items) {
-  if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
-  const groups = new Map();
-  const untagged = [];
+function renderTaskCardHtml(t) {
+  const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
+  const dueStr = formatDue(t);
+  const overdue = isOverdue(t);
+  const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
 
-  for (const t of items) {
-    const tags = Array.isArray(t.tags) ? t.tags.filter(Boolean) : [];
-    if (!tags.length) {
-      untagged.push(t);
-    } else {
-      for (const tag of tags) {
-        const key = tag.toLowerCase();
-        if (!groups.has(key)) groups.set(key, { label: `#${tag}`, items: [] });
-        groups.get(key).items.push(t);
-      }
-    }
-  }
-
-  const ordered = Array.from(groups.values()).sort((a, b) => a.label.localeCompare(b.label));
-  if (untagged.length) ordered.push({ label: 'Untagged', items: untagged });
-
-  return ordered
-    .map(
-      (g) => `
-      <div class="task-group-block">
-        <div class="task-group-head">
-          <span>${escapeHtml(g.label)}</span>
-          <span class="group-count">${g.items.length}</span>
+  return `
+    <article class="task-card ${t.done ? 'is-done' : ''}" data-task-id="${escapeHtml(t.id)}">
+      <div class="task-card-top">
+        <button class="task-check ${t.done ? 'checked' : ''}" data-toggle-task="${escapeHtml(t.id)}" aria-label="Toggle done">
+          ${t.done ? '✓' : ''}
+        </button>
+        <div class="task-body" data-edit-task="${escapeHtml(t.id)}">
+          <div class="task-title"${rtl}>${escapeHtml(t.title)}</div>
         </div>
-        <div class="task-list">
-          ${g.items.map(renderTaskRowHtml).join('')}
+        <span class="prio-dot ${prioClass}" style="margin-top:6px;" title="Priority: ${escapeHtml(t.priority || 'none')}"></span>
+      </div>
+      ${t.notes ? `<p class="task-card-notes">${escapeHtml(t.notes)}</p>` : ''}
+      <div class="task-meta">
+        ${t.kind === 'idea' ? '<span class="task-kind-tag idea">Idea</span>' : ''}
+        ${t.projectId ? `<span class="badge">${escapeHtml(t.projectId)}</span>` : ''}
+        ${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}</span>` : ''}
+        ${(t.tags || []).map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}
+      </div>
+      <div class="task-card-foot">
+        <span style="font-size:11px;color:var(--text-muted);text-transform:capitalize;">${escapeHtml((t.status || 'todo').replace('_', ' '))}</span>
+        <div class="task-row-actions" style="opacity:1;">
+          <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck" aria-label="Push to TapDeck">↗</button>
+          <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit" aria-label="Edit">✎</button>
+          <button class="icon-btn btn-xs danger-icon" data-delete-task="${escapeHtml(t.id)}" title="Delete" aria-label="Delete">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+            </svg>
+          </button>
         </div>
-      </div>`
-    )
-    .join('');
+      </div>
+    </article>
+  `;
 }
 
-function renderTasksGroupedByProject(items) {
+function renderTaskTableHtml(items) {
   if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
-  const groups = new Map();
-  for (const t of items) {
-    const label = t.projectId || 'Unassigned';
-    const key = label.toLowerCase();
-    if (!groups.has(key)) groups.set(key, { label, items: [] });
-    groups.get(key).items.push(t);
+  return `
+    <div class="task-table-wrap">
+      <table class="task-table">
+        <thead>
+          <tr>
+            <th style="width:34px;"></th>
+            <th>Task</th>
+            <th>Project</th>
+            <th>Priority</th>
+            <th>Due</th>
+            <th>Tags</th>
+            <th style="text-align:right;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items
+            .map((t) => {
+              const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
+              const dueStr = formatDue(t);
+              const overdue = isOverdue(t);
+              const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
+              return `
+                <tr class="${t.done ? 'is-done' : ''}">
+                  <td>
+                    <button class="task-check ${t.done ? 'checked' : ''}" data-toggle-task="${escapeHtml(t.id)}" aria-label="Toggle done">${t.done ? '✓' : ''}</button>
+                  </td>
+                  <td class="task-body" data-edit-task="${escapeHtml(t.id)}">
+                    <div class="task-title"${rtl}>${escapeHtml(t.title)}</div>
+                    ${t.kind === 'idea' ? '<span class="task-kind-tag idea">Idea</span>' : ''}
+                  </td>
+                  <td>${t.projectId ? `<span class="badge">${escapeHtml(t.projectId)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
+                  <td><span style="display:inline-flex;align-items:center;gap:6px;text-transform:capitalize;color:var(--text-secondary);"><span class="prio-dot ${prioClass}"></span>${escapeHtml(t.priority || 'none')}</span></td>
+                  <td>${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
+                  <td>${(t.tags || []).length ? t.tags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
+                  <td style="text-align:right;">
+                    <div class="task-row-actions" style="justify-content:flex-end;opacity:1;">
+                      <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck">↗</button>
+                      <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit">✎</button>
+                      <button class="icon-btn btn-xs danger-icon" data-delete-task="${escapeHtml(t.id)}" title="Delete">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                          <polyline points="3 6 5 6 21 6"></polyline>
+                          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                          <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+                        </svg>
+                      </button>
+                    </div>
+                  </td>
+                </tr>`;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function buildTaskGroups(items, groupBy) {
+  if (groupBy === 'tag') {
+    const groups = new Map();
+    const untagged = [];
+    for (const t of items) {
+      const tags = Array.isArray(t.tags) ? t.tags.filter(Boolean) : [];
+      if (!tags.length) {
+        untagged.push(t);
+      } else {
+        for (const tag of tags) {
+          const key = `tag:${tag.toLowerCase()}`;
+          if (!groups.has(key)) groups.set(key, { key, label: `#${tag}`, items: [] });
+          groups.get(key).items.push(t);
+        }
+      }
+    }
+    const ordered = Array.from(groups.values()).sort((a, b) => a.label.localeCompare(b.label));
+    if (untagged.length) ordered.push({ key: 'tag:__untagged', label: 'Untagged', items: untagged });
+    return ordered;
   }
-  const ordered = Array.from(groups.values()).sort((a, b) => a.label.localeCompare(b.label));
-  return ordered
-    .map(
-      (g) => `
-      <div class="task-group-block">
-        <div class="task-group-head">
-          <span>${escapeHtml(g.label)}</span>
-          <span class="group-count">${g.items.length}</span>
-        </div>
-        <div class="task-list">
-          ${g.items.map(renderTaskRowHtml).join('')}
-        </div>
-      </div>`
-    )
-    .join('');
+
+  if (groupBy === 'project') {
+    const groups = new Map();
+    for (const t of items) {
+      const label = t.projectId || 'Unassigned';
+      const key = `proj:${label.toLowerCase()}`;
+      if (!groups.has(key)) groups.set(key, { key, label, items: [] });
+      groups.get(key).items.push(t);
+    }
+    return Array.from(groups.values()).sort((a, b) => a.label.localeCompare(b.label));
+  }
+
+  // Status columns (used by Board layout when groupBy === 'none')
+  const cols = [
+    { key: 'st:todo', label: 'To Do', items: [] },
+    { key: 'st:in_progress', label: 'In Progress', items: [] },
+    { key: 'st:idea', label: 'Ideas', items: [] },
+    { key: 'st:done', label: 'Done', items: [] },
+  ];
+  const byKey = new Map(cols.map((c) => [c.key, c]));
+  for (const t of items) {
+    const st = t.done ? 'done' : t.status === 'in_progress' ? 'in_progress' : t.kind === 'idea' || t.status === 'idea' ? 'idea' : 'todo';
+    byKey.get(`st:${st}`).items.push(t);
+  }
+  return cols.filter((c) => c.items.length > 0 || c.key === 'st:todo' || c.key === 'st:in_progress');
+}
+
+function renderItemsInLayout(items, layout) {
+  if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
+  if (layout === 'cards') {
+    return `<div class="task-cards-grid">${items.map(renderTaskCardHtml).join('')}</div>`;
+  }
+  if (layout === 'table') {
+    return renderTaskTableHtml(items);
+  }
+  return `<div class="task-list">${items.map(renderTaskRowHtml).join('')}</div>`;
+}
+
+function renderTaskBoardHtml(items, groupBy) {
+  if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
+  const groups = buildTaskGroups(items, groupBy);
+  const collapsed = state.taskFilter.collapsedGroups;
+
+  return `
+    <div class="task-board">
+      ${groups
+        .map((g) => {
+          const isCollapsed = collapsed.has(g.key);
+          return `
+          <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}">
+            <button type="button" class="task-group-head" data-toggle-group="${escapeHtml(g.key)}" aria-expanded="${!isCollapsed}">
+              <span class="task-group-head-left">
+                <span class="group-chevron">▾</span>
+                <span>${escapeHtml(g.label)}</span>
+              </span>
+              <span class="group-count">${g.items.length}</span>
+            </button>
+            ${
+              isCollapsed
+                ? ''
+                : `<div class="board-col-cards">${
+                    g.items.map(renderTaskCardHtml).join('') || '<div class="empty-state" style="padding:14px;">Empty</div>'
+                  }</div>`
+            }
+          </section>`;
+        })
+        .join('')}
+    </div>
+  `;
 }
 
 function getFilteredSortedTasks() {
@@ -1075,12 +1205,10 @@ function getFilteredSortedTasks() {
     if (state.scopeProjectId && String(t.projectId || '').toLowerCase() !== state.scopeProjectId.toLowerCase()) {
       return false;
     }
-    // Status bubble filter: active | overdue | done | all
     if (f.status === 'active' && t.done) return false;
     if (f.status === 'overdue' && !isOverdue(t)) return false;
     if (f.status === 'done' && !t.done) return false;
 
-    // Type bubble filter: all | task | idea
     if (f.type === 'task' && t.kind === 'idea') return false;
     if (f.type === 'idea' && t.kind !== 'idea') return false;
 
@@ -1106,12 +1234,34 @@ function getFilteredSortedTasks() {
 }
 
 function renderTasksListMarkup(filtered) {
-  const g = state.taskFilter.groupBy;
-  if (g === 'tag') return renderTasksGroupedByTag(filtered);
-  if (g === 'project') return renderTasksGroupedByProject(filtered);
-  return `<div class="task-list">${
-    filtered.map(renderTaskRowHtml).join('') || '<div class="empty-state">No tasks match these filters.</div>'
-  }</div>`;
+  const { groupBy, layout, collapsedGroups } = state.taskFilter;
+  if (!filtered.length) return '<div class="empty-state">No tasks match these filters.</div>';
+
+  if (layout === 'board') {
+    return renderTaskBoardHtml(filtered, groupBy);
+  }
+
+  if (groupBy === 'tag' || groupBy === 'project') {
+    const groups = buildTaskGroups(filtered, groupBy);
+    return groups
+      .map((g) => {
+        const isCollapsed = collapsedGroups.has(g.key);
+        return `
+        <div class="task-group-block ${isCollapsed ? 'is-collapsed' : ''}">
+          <button type="button" class="task-group-head" data-toggle-group="${escapeHtml(g.key)}" aria-expanded="${!isCollapsed}">
+            <span class="task-group-head-left">
+              <span class="group-chevron">▾</span>
+              <span>${escapeHtml(g.label)}</span>
+            </span>
+            <span class="group-count">${g.items.length}</span>
+          </button>
+          ${isCollapsed ? '' : renderItemsInLayout(g.items, layout)}
+        </div>`;
+      })
+      .join('');
+  }
+
+  return renderItemsInLayout(filtered, layout);
 }
 
 function renderTasksView(container) {
@@ -1223,16 +1373,22 @@ function renderTasksView(container) {
     </div>
 
     <div class="glass-card panel-section">
-      <!-- Clean Search Bar (Name / Date / Time) + Group By Selector -->
+      <!-- Clean Search Bar (Name / Date / Time) + Group By + View Layout Switcher -->
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-bottom:10px;border-bottom:1px solid var(--border-hairline);">
-        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:190px;" placeholder="Search tasks by name, date, or time..." value="${escapeHtml(
+        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:170px;" placeholder="Search tasks by name, date, or time..." value="${escapeHtml(
           f.query || ''
         )}" />
-        <select class="glass-select" id="taskGroupBySelect" aria-label="Group tasks by" style="width:auto;min-width:142px;">
+        <select class="glass-select" id="taskGroupBySelect" aria-label="Group tasks by" style="width:auto;min-width:138px;">
           <option value="none" ${f.groupBy === 'none' ? 'selected' : ''}>Group by: None</option>
-          <option value="tag" ${f.groupBy === 'tag' ? 'selected' : ''}>Group by: Tag</option>
           <option value="project" ${f.groupBy === 'project' ? 'selected' : ''}>Group by: Project</option>
+          <option value="tag" ${f.groupBy === 'tag' ? 'selected' : ''}>Group by: Tag</option>
         </select>
+        <div class="view-switcher" role="group" aria-label="Task view layout">
+          <button type="button" class="view-sw-btn ${f.layout === 'list' ? 'active' : ''}" data-task-layout="list" title="List view">List</button>
+          <button type="button" class="view-sw-btn ${f.layout === 'cards' ? 'active' : ''}" data-task-layout="cards" title="Cards view">Cards</button>
+          <button type="button" class="view-sw-btn ${f.layout === 'table' ? 'active' : ''}" data-task-layout="table" title="Table view">Table</button>
+          <button type="button" class="view-sw-btn ${f.layout === 'board' ? 'active' : ''}" data-task-layout="board" title="Board view">Board</button>
+        </div>
       </div>
 
       <div id="tasksListHost">
@@ -1242,9 +1398,23 @@ function renderTasksView(container) {
   `;
 
   const listHost = container.querySelector('#tasksListHost');
+  const bindGroupToggles = () => {
+    listHost.querySelectorAll('[data-toggle-group]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.toggleGroup;
+        if (state.taskFilter.collapsedGroups.has(key)) {
+          state.taskFilter.collapsedGroups.delete(key);
+        } else {
+          state.taskFilter.collapsedGroups.add(key);
+        }
+        refreshListOnly();
+      });
+    });
+  };
   const refreshListOnly = () => {
     listHost.innerHTML = renderTasksListMarkup(getFilteredSortedTasks());
     bindTaskRowEvents(listHost);
+    bindGroupToggles();
   };
 
   const toggleMenu = (name) => {
@@ -1298,7 +1468,19 @@ function renderTasksView(container) {
 
   container.querySelector('#taskGroupBySelect')?.addEventListener('change', (e) => {
     state.taskFilter.groupBy = e.target.value;
+    saveUiPrefs({ taskGroupBy: state.taskFilter.groupBy });
     refreshListOnly();
+  });
+
+  container.querySelectorAll('[data-task-layout]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.taskFilter.layout = btn.dataset.taskLayout;
+      saveUiPrefs({ taskLayout: state.taskFilter.layout });
+      container.querySelectorAll('[data-task-layout]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.taskLayout === state.taskFilter.layout);
+      });
+      refreshListOnly();
+    });
   });
 
   // Project dropdown live search
@@ -1346,6 +1528,7 @@ function renderTasksView(container) {
   container.querySelector('#tasksPullTapDeckBtn')?.addEventListener('click', () => openTapDeckPullModal());
 
   bindTaskRowEvents(listHost);
+  bindGroupToggles();
 }
 
 function bindTaskRowEvents(container) {
