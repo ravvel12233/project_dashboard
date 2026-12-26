@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": 1798314379024,
+  "updatedAt": 1798314497065,
   "items": [
     {
       "id": "rem_20261226_06",
@@ -32,15 +32,15 @@
         "launch",
         "pwa"
       ],
-      "status": "todo",
+      "status": "done",
       "priority": "high",
       "dateKey": "2026-12-26",
       "dueHour": null,
-      "done": false,
+      "done": true,
       "onHold": false,
       "url": "",
       "createdAt": 1766760000000,
-      "updatedAt": 1798314374466
+      "updatedAt": 1798314497061
     },
     {
       "id": "rem_20261226_02",
