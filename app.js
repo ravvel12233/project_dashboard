@@ -602,7 +602,7 @@ function applyThemeAndShell() {
   const theme = state.ui.theme || 'dark';
   document.documentElement.setAttribute('data-theme', theme);
   const themeMeta = document.getElementById('themeColorMeta');
-  if (themeMeta) themeMeta.setAttribute('content', theme === 'light' ? '#f4f6fa' : '#090b10');
+  if (themeMeta) themeMeta.setAttribute('content', theme === 'light' ? '#e9edf4' : '#050608');
   const shell = document.getElementById('appShell');
   shell.classList.toggle('sidebar-collapsed', Boolean(state.ui.sidebarCollapsed));
 
@@ -716,7 +716,17 @@ function renderHomeView(container) {
   const allItems = (state.tasksDoc.items || []).filter(
     (t) => !state.scopeProjectId || String(t.projectId || '').toLowerCase() === state.scopeProjectId.toLowerCase()
   );
+  const totalCount = allItems.length;
   const openItems = allItems.filter((t) => !t.done);
+  const doneCount = allItems.filter((t) => t.done).length;
+  const completionPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+
+  const statusBuckets = { todo: 0, in_progress: 0, idea: 0, hold: 0, closed: 0 };
+  for (const t of allItems) {
+    const k = getTaskStatusKey(t);
+    statusBuckets[k] = (statusBuckets[k] || 0) + 1;
+  }
+
   const highCount = openItems.filter((t) => t.priority === 'high').length;
   const scheduled = openItems.filter((t) => Boolean(t.dateKey));
   const overdueCount = openItems.filter(isOverdue).length;
@@ -738,68 +748,168 @@ function renderHomeView(container) {
     })
     .slice(0, 7);
 
+  // Greeting + Date
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const dateLabel = new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
+
+  // SVG Ring Math (radius 46 -> circumference 289.03)
+  const ringR = 46;
+  const ringCirc = 2 * Math.PI * ringR;
+  const ringOffset = ringCirc * (1 - completionPct / 100);
+
+  const segOrder = [
+    { key: 'todo', label: 'To Do', dot: 'var(--green)', count: statusBuckets.todo },
+    { key: 'in_progress', label: 'In Progress', dot: 'var(--accent)', count: statusBuckets.in_progress },
+    { key: 'idea', label: 'Ideas', dot: 'var(--violet)', count: statusBuckets.idea },
+    { key: 'hold', label: 'Hold', dot: 'var(--amber)', count: statusBuckets.hold },
+    { key: 'closed', label: 'Closed', dot: 'var(--slate-closed)', count: statusBuckets.closed },
+  ];
+
   container.innerHTML = `
-    <!-- Homepage-Style Symmetric 4-Tile Stat Strip (Semantic Buttons) -->
-    <section class="stat-strip" aria-label="Workspace metrics">
-      <button type="button" class="glass-card interactive stat-tile" data-jump="projects">
-        <span class="stat-label">Projects <span aria-hidden="true">↗</span></span>
-        <span class="stat-value">${projects.length}</span>
-        <span class="stat-sub">${projects.length ? 'GitHub repositories' : 'Connect PAT for private'}</span>
-      </button>
-      <button type="button" class="glass-card interactive stat-tile" data-jump="tasks">
-        <span class="stat-label">Open Tasks <span aria-hidden="true">↗</span></span>
-        <span class="stat-value">${openItems.length}</span>
-        <span class="stat-sub">${highCount} high · ${openItems.filter((i) => i.kind === 'idea').length} idea${openItems.filter((i) => i.kind === 'idea').length === 1 ? '' : 's'}</span>
-      </button>
-      <button type="button" class="glass-card interactive stat-tile" data-jump="tasks-sched">
-        <span class="stat-label">Scheduled <span aria-hidden="true">↗</span></span>
-        <span class="stat-value">${scheduled.length}</span>
-        <span class="stat-sub">${overdueCount ? `${overdueCount} overdue` : 'On schedule'}</span>
-      </button>
-      <button type="button" class="glass-card interactive stat-tile" data-jump="chats">
-        <span class="stat-label">Code Chats <span aria-hidden="true">↗</span></span>
-        <span class="stat-value">${chats.length}</span>
-        <span class="stat-sub">${chats.length ? 'Synced Markdown' : 'Ready for AI repo'}</span>
-      </button>
+    <!-- Editorial Hero Header -->
+    <div class="home-hero-head">
+      <div>
+        <div class="home-greeting-kicker">${escapeHtml(dateLabel)} · Work Studio</div>
+        <h2 class="home-greeting-title">${escapeHtml(greeting)}</h2>
+      </div>
+      <div class="home-hero-actions">
+        <button type="button" class="btn btn-sm" id="homePullTapDeckBtn">Pull TapDeck</button>
+        <button type="button" class="btn btn-primary btn-sm" id="homeNewTaskBtn">+&nbsp;New Task</button>
+      </div>
+    </div>
+
+    <!-- Dominant Focal Point: Work Pulse Progress Ring + Status Breakdown + Side Bento -->
+    <section class="home-focal-grid" aria-label="Work studio overview">
+      <div class="glass-card hero-pulse-card">
+        <div class="focus-ring-wrap" aria-label="${completionPct}% of work items complete">
+          <svg class="focus-ring-svg" viewBox="0 0 112 112" aria-hidden="true">
+            <defs>
+              <linearGradient id="workHubRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#34d399" />
+                <stop offset="100%" stop-color="#38bdf8" />
+              </linearGradient>
+            </defs>
+            <circle class="focus-ring-track" cx="56" cy="56" r="${ringR}"></circle>
+            <circle class="focus-ring-arc" cx="56" cy="56" r="${ringR}" stroke-dasharray="${ringCirc.toFixed(2)}" stroke-dashoffset="${ringOffset.toFixed(2)}"></circle>
+          </svg>
+          <div class="focus-ring-center">
+            <span class="focus-ring-pct">${completionPct}%</span>
+            <span class="focus-ring-sub">Done</span>
+          </div>
+        </div>
+
+        <div class="focus-pulse-body">
+          <div class="focus-pulse-top">
+            <div class="focus-pulse-headline">
+              <span class="focus-big-num">${openItems.length}</span>
+              <span class="focus-big-label">active work item${openItems.length === 1 ? '' : 's'}</span>
+            </div>
+            <span class="focus-total-meta">${doneCount}/${totalCount} closed</span>
+          </div>
+
+          <div class="status-bar-track" role="img" aria-label="Task status distribution">
+            ${
+              totalCount > 0
+                ? segOrder
+                    .filter((s) => s.count > 0)
+                    .map(
+                      (s) =>
+                        `<div class="status-bar-seg seg-${s.key}" style="width:${((s.count / totalCount) * 100).toFixed(1)}%" title="${s.label}: ${s.count}"></div>`
+                    )
+                    .join('')
+                : '<div class="status-bar-seg seg-closed" style="width:100%;opacity:0.2;"></div>'
+            }
+          </div>
+
+          <div class="status-legend-row">
+            ${segOrder
+              .map(
+                (s) => `
+              <button type="button" class="legend-pill" data-jump-status="${s.key}">
+                <span class="lang-dot" style="background:${s.dot};width:6px;height:6px;" aria-hidden="true"></span>
+                <span>${s.label}</span>
+                <strong>${s.count}</strong>
+              </button>`
+              )
+              .join('')}
+          </div>
+
+          <div class="focus-health-strip">
+            <button type="button" class="health-link" data-jump="tasks-sched">
+              <span>Scheduled</span><strong>${scheduled.length}</strong>
+            </button>
+            <button type="button" class="health-link ${overdueCount ? 'is-warn' : ''}" data-jump="tasks-overdue">
+              <span>Overdue</span><strong>${overdueCount}</strong>
+            </button>
+            <button type="button" class="health-link" data-jump="tasks">
+              <span>High priority</span><strong>${highCount}</strong>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-side-stack">
+        <button type="button" class="glass-card interactive bento-metric-card" data-jump="projects">
+          <div class="bento-card-top">
+            <span class="bento-kicker">GitHub Repositories</span>
+            <span style="color:var(--text-muted);font-size:12px;" aria-hidden="true">↗</span>
+          </div>
+          <div class="bento-main-row">
+            <span class="bento-big">${projects.length}</span>
+            <span class="badge badge-active">${projects.length ? 'Synced' : 'Static'}</span>
+          </div>
+          <span class="bento-sub">${projects.length ? projects.slice(0, 2).map((p) => p.name).join(' · ') : 'Connect PAT for private repos'}</span>
+        </button>
+
+        <button type="button" class="glass-card interactive bento-metric-card" data-jump="chats">
+          <div class="bento-card-top">
+            <span class="bento-kicker">Code Conversations</span>
+            <span style="color:var(--text-muted);font-size:12px;" aria-hidden="true">↗</span>
+          </div>
+          <div class="bento-main-row">
+            <span class="bento-big">${chats.length}</span>
+            <span class="muted-chip">${chats.length ? 'Markdown' : 'AI Repo Ready'}</span>
+          </div>
+          <span class="bento-sub">${chats.length ? escapeHtml(chats[0].title) : 'Ready for AI Conversations repo'}</span>
+        </button>
+      </div>
     </section>
 
-    <!-- Main 2-Column Home Grid (Open Sections, Zero Nested-Card Bloat) -->
+    <!-- Primary Workspace Split: Up Next Tasks (Left) + Active Repositories (Right) -->
     <div class="home-grid">
       <section class="home-section">
         <div class="section-head">
-          <h2>GitHub Repositories</h2>
-          <div style="display:flex;gap:4px;">
-            <button class="btn btn-ghost btn-xs" data-jump="projects">All (${projects.length}) →</button>
-          </div>
-        </div>
-        <div class="projects-grid compact">
-          ${
-            displayProjects.map((p) => renderProjectCardHtml(p, true)).join('') ||
-            '<div class="empty-state">No GitHub repositories loaded yet. Connect a PAT in Settings to load private repos.</div>'
-          }
-        </div>
-      </section>
-
-      <section class="home-section">
-        <div class="section-head">
           <h2>Up Next · Tasks</h2>
-          <div style="display:flex;gap:4px;">
-            <button class="btn btn-ghost btn-xs" id="homePullTapDeckBtn">Pull TapDeck</button>
-            <button class="btn btn-ghost btn-xs" data-jump="tasks">All (${openItems.length}) →</button>
-          </div>
+          <button type="button" class="btn btn-ghost btn-xs" data-jump="tasks">View all (${openItems.length})&nbsp;→</button>
         </div>
-        <div class="glass-card panel-section">
+        <div class="glass-card quick-capture-card">
           <form class="quick-add-row" id="homeQuickAddForm">
-            <input type="text" class="glass-input" id="homeQuickTitle" placeholder="Quick add work task or idea&hellip;" aria-label="Quick add work task or idea" required />
+            <input type="text" class="glass-input" id="homeQuickTitle" placeholder="Quick capture a work task or idea&hellip;" aria-label="Quick capture a work task or idea" required />
             <select class="glass-select" id="homeQuickKind" aria-label="Type">
               <option value="task">Task</option>
               <option value="idea">Idea</option>
             </select>
             <button type="submit" class="btn btn-primary btn-sm">Add</button>
           </form>
-          <div class="task-list" id="homeTaskList">
-            ${upNext.map(renderTaskRowHtml).join('') || '<div class="empty-state">All work items complete.</div>'}
+          <div class="quick-capture-body">
+            <div class="task-list" id="homeTaskList">
+              ${upNext.map(renderTaskRowHtml).join('') || '<div class="empty-state">All work items complete.</div>'}
+            </div>
           </div>
+        </div>
+      </section>
+
+      <section class="home-section">
+        <div class="section-head">
+          <h2>Active Repositories</h2>
+          <button type="button" class="btn btn-ghost btn-xs" data-jump="projects">All (${projects.length})&nbsp;→</button>
+        </div>
+        <div class="projects-grid compact">
+          ${
+            displayProjects.map((p) => renderProjectCardHtml(p, true)).join('') ||
+            '<div class="empty-state">No GitHub repositories loaded yet. Connect a PAT in Settings to load private repos.</div>'
+          }
         </div>
       </section>
     </div>
@@ -811,16 +921,16 @@ function renderHomeView(container) {
       <div class="section-head">
         <h2>Recent Code Conversations</h2>
         <div style="display:flex;gap:4px;">
-          <button class="btn btn-ghost btn-xs" id="homeNewChatBtn">+ New</button>
-          <button class="btn btn-ghost btn-xs" data-jump="chats">All (${chats.length}) →</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="homeNewChatBtn">+&nbsp;New</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-jump="chats">All (${chats.length})&nbsp;→</button>
         </div>
       </div>
-      <div class="projects-grid compact">
+      <div class="projects-grid">
         ${chats
           .slice(0, 4)
           .map(
             (c) => `
-          <button class="glass-card interactive chat-item" data-open-chat="${escapeHtml(c.id)}">
+          <button type="button" class="glass-card interactive chat-item" data-open-chat="${escapeHtml(c.id)}">
             <div class="chat-item-title">${escapeHtml(c.title)}</div>
             <div class="chat-item-summary">${escapeHtml(c.summary || c.path)}</div>
             <div class="chat-item-meta">
@@ -845,13 +955,29 @@ function renderHomeView(container) {
       else if (target === 'tasks-sched') {
         state.taskFilter.status = 'active';
         setView('tasks');
+      } else if (target === 'tasks-overdue') {
+        state.taskFilter.status = 'overdue';
+        setView('tasks');
       } else {
         setView(target);
       }
     });
   });
 
+  container.querySelectorAll('[data-jump-status]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const k = btn.dataset.jumpStatus;
+      state.taskFilter.status = k === 'closed' ? 'done' : 'all';
+      state.taskFilter.type = k === 'idea' ? 'idea' : 'all';
+      state.taskFilter.layout = 'board';
+      state.taskFilter.groupBy = 'none';
+      saveUiPrefs({ taskLayout: 'board', taskGroupBy: 'none' });
+      setView('tasks');
+    });
+  });
+
   container.querySelector('#homePullTapDeckBtn')?.addEventListener('click', () => openTapDeckPullModal());
+  container.querySelector('#homeNewTaskBtn')?.addEventListener('click', () => openTaskModal(null));
   container.querySelector('#homeNewChatBtn')?.addEventListener('click', () => openChatEditorModal(null));
 
   container.querySelector('#homeQuickAddForm')?.addEventListener('submit', async (e) => {
@@ -961,6 +1087,7 @@ function renderProjectsView(container) {
   ];
 
   container.innerHTML = `
+    <h2 class="mobile-view-title">Projects</h2>
     <div class="toolbar-row">
       <div class="pill-tabs">
         ${projStatusTabs
@@ -1827,8 +1954,9 @@ function renderTaskBoardHtml(items, groupBy) {
       ${groups
         .map((g) => {
           const isCollapsed = collapsed.has(g.key);
+          const colStatus = g.key.startsWith('st:') ? g.key.slice(3) : g.statusMeta ? g.statusMeta.key : '';
           return `
-          <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}">
+          <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}"${colStatus ? ` data-col-status="${escapeHtml(colStatus)}"` : ''}>
             <button type="button" class="task-group-head" data-toggle-group="${escapeHtml(g.key)}" aria-expanded="${!isCollapsed}">
               <span class="task-group-head-left">
                 <span class="group-chevron">▾</span>
@@ -2064,7 +2192,7 @@ function renderProjectFoldersOuterHtml(items, layout) {
           .map((c) => {
             const isCollapsed = collapsed.has(c.key);
             return `
-            <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}">
+            <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}" data-col-status="${escapeHtml(c.stateKey)}">
               <button type="button" class="task-group-head" data-toggle-group="${escapeHtml(c.key)}" aria-expanded="${!isCollapsed}">
                 <span class="task-group-head-left">
                   <span class="group-chevron">▾</span>
@@ -2255,150 +2383,164 @@ function renderTasksView(container) {
   ];
   const layoutLabels = { list: 'List', cards: 'Cards', table: 'Table', board: 'Board' };
 
+  document.getElementById('mobileSheetScrim')?.classList.toggle('hidden', !f.openMenu);
+
   container.innerHTML = `
-    <div class="toolbar-row">
-      <div class="pill-tabs" style="align-items:center;">
-        <!-- Bubble 1: Status (Active, Overdue, Done, All) -->
-        <div class="filter-dropdown" data-dd="status">
-          <button type="button" class="pill-tab ${f.status !== 'all' ? 'active' : ''}" id="statusDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'status'}" aria-controls="statusDropdownMenu">
-            Status: ${escapeHtml(statusLabels[f.status] || 'Active')}&nbsp;<span aria-hidden="true">▾</span>
-          </button>
-          <div class="filter-dropdown-menu ${f.openMenu === 'status' ? '' : 'hidden'}" id="statusDropdownMenu" role="menu" style="width:196px;">
-            <div class="filter-dropdown-list">
-              ${statusOptions
-                .map(
-                  ([val, label, cnt]) => `
-                <button type="button" role="menuitemradio" aria-checked="${f.status === val}" class="filter-dropdown-item ${f.status === val ? 'active' : ''}" data-pick-status="${val}">
-                  <span>${label}</span>
-                  <span class="muted-chip">${cnt}</span>
-                </button>`
-                )
-                .join('')}
-            </div>
-          </div>
-        </div>
-
-        <!-- Bubble 2: Type (Tasks, Ideas, All) -->
-        <div class="filter-dropdown" data-dd="type">
-          <button type="button" class="pill-tab ${f.type !== 'all' ? 'active' : ''}" id="typeDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'type'}" aria-controls="typeDropdownMenu">
-            ${escapeHtml(typeLabels[f.type] || 'Tasks & Ideas')}&nbsp;<span aria-hidden="true">▾</span>
-          </button>
-          <div class="filter-dropdown-menu ${f.openMenu === 'type' ? '' : 'hidden'}" id="typeDropdownMenu" role="menu" style="width:206px;">
-            <div class="filter-dropdown-list">
-              ${typeOptions
-                .map(
-                  ([val, label, cnt]) => `
-                <button type="button" role="menuitemradio" aria-checked="${f.type === val}" class="filter-dropdown-item ${f.type === val ? 'active' : ''}" data-pick-type="${val}">
-                  <span>${label}</span>
-                  <span class="muted-chip">${cnt}</span>
-                </button>`
-                )
-                .join('')}
-            </div>
-          </div>
-        </div>
-
-        <!-- Bubble 3: Searchable Projects Dropdown -->
-        <div class="filter-dropdown" data-dd="project" id="projectFilterDropdown">
-          <button type="button" class="pill-tab ${state.scopeProjectId ? 'active' : ''}" id="projectDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'project'}" aria-controls="projectDropdownMenu">
-            ${state.scopeProjectId ? `Project: ${escapeHtml(state.scopeProjectId)}` : 'Projects'}&nbsp;<span aria-hidden="true">▾</span>
-          </button>
-          <div class="filter-dropdown-menu ${f.openMenu === 'project' ? '' : 'hidden'}" id="projectDropdownMenu" role="menu">
-            <input type="search" class="glass-input" id="projectDropdownSearch" placeholder="Search projects&hellip;" aria-label="Search projects" value="${escapeHtml(
-              f.projectSearch || ''
-            )}" />
-            <div class="filter-dropdown-list" id="projectDropdownList">
-              <button type="button" role="menuitemradio" aria-checked="${!state.scopeProjectId}" class="filter-dropdown-item ${!state.scopeProjectId ? 'active' : ''}" data-pick-project="">
-                <span>All&nbsp;Projects</span>
-                <span class="muted-chip">${all.filter((t) => !t.done).length}</span>
-              </button>
-              ${
-                visibleProjectOptions
+    <h2 class="mobile-view-title">Tasks</h2>
+    <div class="tasks-workspace-card">
+      <!-- Unified Linear View Header: Filter Bubbles + Action Cluster -->
+      <div class="tasks-view-header">
+        <div class="pill-tabs">
+          <!-- Bubble 1: Status (Active, Overdue, Done, All) -->
+          <div class="filter-dropdown" data-dd="status">
+            <button type="button" class="pill-tab ${f.status !== 'all' ? 'active' : ''}" id="statusDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'status'}" aria-controls="statusDropdownMenu">
+              Status: ${escapeHtml(statusLabels[f.status] || 'Active')}&nbsp;<span aria-hidden="true">▾</span>
+            </button>
+            <div class="filter-dropdown-menu ${f.openMenu === 'status' ? '' : 'hidden'}" id="statusDropdownMenu" role="menu" style="width:196px;">
+              <div class="filter-dropdown-list">
+                ${statusOptions
                   .map(
-                    (p) => `
-                <button type="button" role="menuitemradio" aria-checked="${
-                  state.scopeProjectId.toLowerCase() === p.id.toLowerCase()
-                }" class="filter-dropdown-item ${
-                  state.scopeProjectId.toLowerCase() === p.id.toLowerCase() ? 'active' : ''
-                }" data-pick-project="${escapeHtml(p.id)}">
-                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
-                  <span class="muted-chip">${getOpenTaskCountForProject(p.id)}</span>
-                </button>`
+                    ([val, label, cnt]) => `
+                  <button type="button" role="menuitemradio" aria-checked="${f.status === val}" class="filter-dropdown-item ${f.status === val ? 'active' : ''}" data-pick-status="${val}">
+                    <span>${label}</span>
+                    <span class="muted-chip">${cnt}</span>
+                  </button>`
                   )
-                  .join('') || '<div style="padding:8px;font-size:12px;color:var(--text-muted);text-align:center;">No matching projects</div>'
-              }
+                  .join('')}
+              </div>
+            </div>
+          </div>
+
+          <!-- Bubble 2: Type (Tasks, Ideas, All) -->
+          <div class="filter-dropdown" data-dd="type">
+            <button type="button" class="pill-tab ${f.type !== 'all' ? 'active' : ''}" id="typeDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'type'}" aria-controls="typeDropdownMenu">
+              ${escapeHtml(typeLabels[f.type] || 'Tasks & Ideas')}&nbsp;<span aria-hidden="true">▾</span>
+            </button>
+            <div class="filter-dropdown-menu ${f.openMenu === 'type' ? '' : 'hidden'}" id="typeDropdownMenu" role="menu" style="width:206px;">
+              <div class="filter-dropdown-list">
+                ${typeOptions
+                  .map(
+                    ([val, label, cnt]) => `
+                  <button type="button" role="menuitemradio" aria-checked="${f.type === val}" class="filter-dropdown-item ${f.type === val ? 'active' : ''}" data-pick-type="${val}">
+                    <span>${label}</span>
+                    <span class="muted-chip">${cnt}</span>
+                  </button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+          </div>
+
+          <!-- Bubble 3: Searchable Projects Dropdown -->
+          <div class="filter-dropdown" data-dd="project" id="projectFilterDropdown">
+            <button type="button" class="pill-tab ${state.scopeProjectId ? 'active' : ''}" id="projectDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'project'}" aria-controls="projectDropdownMenu">
+              ${state.scopeProjectId ? `Project: ${escapeHtml(state.scopeProjectId)}` : 'Projects'}&nbsp;<span aria-hidden="true">▾</span>
+            </button>
+            <div class="filter-dropdown-menu ${f.openMenu === 'project' ? '' : 'hidden'}" id="projectDropdownMenu" role="menu">
+              <input type="search" class="glass-input" id="projectDropdownSearch" placeholder="Search projects&hellip;" aria-label="Search projects" value="${escapeHtml(
+                f.projectSearch || ''
+              )}" />
+              <div class="filter-dropdown-list" id="projectDropdownList">
+                <button type="button" role="menuitemradio" aria-checked="${!state.scopeProjectId}" class="filter-dropdown-item ${!state.scopeProjectId ? 'active' : ''}" data-pick-project="">
+                  <span>All&nbsp;Projects</span>
+                  <span class="muted-chip">${all.filter((t) => !t.done).length}</span>
+                </button>
+                ${
+                  visibleProjectOptions
+                    .map(
+                      (p) => `
+                  <button type="button" role="menuitemradio" aria-checked="${
+                    state.scopeProjectId.toLowerCase() === p.id.toLowerCase()
+                  }" class="filter-dropdown-item ${
+                    state.scopeProjectId.toLowerCase() === p.id.toLowerCase() ? 'active' : ''
+                  }" data-pick-project="${escapeHtml(p.id)}">
+                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
+                    <span class="muted-chip">${getOpenTaskCountForProject(p.id)}</span>
+                  </button>`
+                    )
+                    .join('') || '<div style="padding:8px;font-size:12px;color:var(--text-muted);text-align:center;">No matching projects</div>'
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tasks-header-actions" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button type="button" class="btn btn-sm" id="tasksBulkImportBtn">Bulk Import</button>
+          <button type="button" class="btn btn-sm" id="tasksPullTapDeckBtn">Pull TapDeck</button>
+          <button type="button" class="btn btn-primary btn-sm" id="tasksNewBtn">+&nbsp;New Task</button>
+        </div>
+      </div>
+
+      <!-- Flush Search + Group + Level + View Sub-Bar -->
+      <div class="tasks-controls-bar">
+        <div class="search-input-wrap">
+          <span class="search-input-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="20" y1="20" x2="16.65" y2="16.65"></line>
+            </svg>
+          </span>
+          <input type="search" id="taskSearchInput" class="glass-input" placeholder="Search tasks by name, date, or time&hellip;" aria-label="Search tasks by name, date, or time" value="${escapeHtml(
+            f.query || ''
+          )}" />
+        </div>
+
+        <div class="tasks-controls-right">
+          <!-- Group By Bubble -->
+          <div class="filter-dropdown" data-dd="group">
+            <button type="button" class="pill-tab ${f.groupBy !== 'none' ? 'active' : ''}" id="groupDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'group'}" aria-controls="groupDropdownMenu">
+              Group: ${escapeHtml(groupLabels[f.groupBy] || 'None')}&nbsp;<span aria-hidden="true">▾</span>
+            </button>
+            <div class="filter-dropdown-menu align-right ${f.openMenu === 'group' ? '' : 'hidden'}" id="groupDropdownMenu" role="menu" style="width:176px;">
+              <div class="filter-dropdown-list">
+                ${groupOptions
+                  .map(
+                    ([val, label]) => `
+                  <button type="button" role="menuitemradio" aria-checked="${f.groupBy === val}" class="filter-dropdown-item ${f.groupBy === val ? 'active' : ''}" data-pick-group="${val}">
+                    <span>${label}</span>
+                    ${f.groupBy === val ? '<span style="color:var(--accent);" aria-hidden="true">✓</span>' : ''}
+                  </button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+          </div>
+
+          <!-- Inline | Folders Level Switcher (shown when Group by: Project) -->
+          ${
+            f.groupBy === 'project'
+              ? `
+            <div class="level-switcher" role="group" aria-label="Project group level">
+              <button type="button" class="level-sw-btn ${f.projectMode === 'inline' ? 'active' : ''}" aria-pressed="${f.projectMode === 'inline'}" data-project-mode="inline">Inline</button>
+              <button type="button" class="level-sw-btn ${f.projectMode === 'folders' ? 'active' : ''}" aria-pressed="${f.projectMode === 'folders'}" data-project-mode="folders">Folders</button>
+            </div>`
+              : ''
+          }
+
+          <!-- View Layout Bubble Dropdown -->
+          <div class="filter-dropdown" data-dd="view">
+            <button type="button" class="pill-tab ${f.layout !== 'list' ? 'active' : ''}" id="viewDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'view'}" aria-controls="viewDropdownMenu">
+              View: ${escapeHtml(layoutLabels[f.layout] || 'List')}&nbsp;<span aria-hidden="true">▾</span>
+            </button>
+            <div class="filter-dropdown-menu align-right ${f.openMenu === 'view' ? '' : 'hidden'}" id="viewDropdownMenu" role="menu" style="width:186px;">
+              <div class="filter-dropdown-list">
+                ${layoutOptions
+                  .map(
+                    ([val, label]) => `
+                  <button type="button" role="menuitemradio" aria-checked="${f.layout === val}" class="filter-dropdown-item ${f.layout === val ? 'active' : ''}" data-pick-layout="${val}">
+                    <span>${label}</span>
+                    ${f.layout === val ? '<span style="color:var(--accent);" aria-hidden="true">✓</span>' : ''}
+                  </button>`
+                  )
+                  .join('')}
+              </div>
             </div>
           </div>
         </div>
       </div>
 
-      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-        <button type="button" class="btn btn-sm" id="tasksBulkImportBtn">Bulk Import</button>
-        <button type="button" class="btn btn-sm" id="tasksPullTapDeckBtn">Pull TapDeck</button>
-        <button type="button" class="btn btn-primary btn-sm" id="tasksNewBtn">+&nbsp;New Task</button>
-      </div>
-    </div>
-
-    <div class="glass-card panel-section">
-      <!-- Clean Search Bar (Name / Date / Time) + Group Bubble + Inline/Folders + View Bubble -->
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-bottom:10px;border-bottom:1px solid var(--border-hairline);">
-        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:170px;" placeholder="Search tasks by name, date, or time&hellip;" aria-label="Search tasks by name, date, or time" value="${escapeHtml(
-          f.query || ''
-        )}" />
-
-        <!-- Group By Bubble -->
-        <div class="filter-dropdown" data-dd="group">
-          <button type="button" class="pill-tab ${f.groupBy !== 'none' ? 'active' : ''}" id="groupDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'group'}" aria-controls="groupDropdownMenu">
-            Group: ${escapeHtml(groupLabels[f.groupBy] || 'None')}&nbsp;<span aria-hidden="true">▾</span>
-          </button>
-          <div class="filter-dropdown-menu align-right ${f.openMenu === 'group' ? '' : 'hidden'}" id="groupDropdownMenu" role="menu" style="width:176px;">
-            <div class="filter-dropdown-list">
-              ${groupOptions
-                .map(
-                  ([val, label]) => `
-                <button type="button" role="menuitemradio" aria-checked="${f.groupBy === val}" class="filter-dropdown-item ${f.groupBy === val ? 'active' : ''}" data-pick-group="${val}">
-                  <span>${label}</span>
-                  ${f.groupBy === val ? '<span style="color:var(--accent);" aria-hidden="true">✓</span>' : ''}
-                </button>`
-                )
-                .join('')}
-            </div>
-          </div>
-        </div>
-
-        <!-- Inline | Folders Level Switcher (shown when Group by: Project) -->
-        ${
-          f.groupBy === 'project'
-            ? `
-          <div class="level-switcher" role="group" aria-label="Project group level">
-            <button type="button" class="level-sw-btn ${f.projectMode === 'inline' ? 'active' : ''}" aria-pressed="${f.projectMode === 'inline'}" data-project-mode="inline">Inline</button>
-            <button type="button" class="level-sw-btn ${f.projectMode === 'folders' ? 'active' : ''}" aria-pressed="${f.projectMode === 'folders'}" data-project-mode="folders">Folders</button>
-          </div>`
-            : ''
-        }
-
-        <!-- View Layout Bubble Dropdown -->
-        <div class="filter-dropdown" data-dd="view">
-          <button type="button" class="pill-tab ${f.layout !== 'list' ? 'active' : ''}" id="viewDropdownBtn" aria-haspopup="menu" aria-expanded="${f.openMenu === 'view'}" aria-controls="viewDropdownMenu">
-            View: ${escapeHtml(layoutLabels[f.layout] || 'List')}&nbsp;<span aria-hidden="true">▾</span>
-          </button>
-          <div class="filter-dropdown-menu align-right ${f.openMenu === 'view' ? '' : 'hidden'}" id="viewDropdownMenu" role="menu" style="width:186px;">
-            <div class="filter-dropdown-list">
-              ${layoutOptions
-                .map(
-                  ([val, label]) => `
-                <button type="button" role="menuitemradio" aria-checked="${f.layout === val}" class="filter-dropdown-item ${f.layout === val ? 'active' : ''}" data-pick-layout="${val}">
-                  <span>${label}</span>
-                  ${f.layout === val ? '<span style="color:var(--accent);" aria-hidden="true">✓</span>' : ''}
-                </button>`
-                )
-                .join('')}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div id="tasksListHost">
+      <div class="tasks-content-body" id="tasksListHost">
         ${renderTasksListMarkup(filtered)}
       </div>
     </div>
@@ -2616,6 +2758,7 @@ function renderTasksView(container) {
       container.querySelector(`#${key}DropdownMenu`)?.classList.toggle('hidden', !isOpen);
       container.querySelector(`#${key}DropdownBtn`)?.setAttribute('aria-expanded', String(isOpen));
     }
+    document.getElementById('mobileSheetScrim')?.classList.toggle('hidden', !state.taskFilter.openMenu);
     if (state.taskFilter.openMenu === 'project') {
       setTimeout(() => container.querySelector('#projectDropdownSearch')?.focus(), 10);
     }
@@ -2851,6 +2994,7 @@ function renderFullChatsView(container) {
   }
 
   container.innerHTML = `
+    <h2 class="mobile-view-title">Code Conversations</h2>
     <div class="chats-workspace">
       <section class="glass-card chats-list-pane">
         <div class="section-head">
@@ -4208,6 +4352,8 @@ function downloadJson(filename, obj) {
 
 function setView(view) {
   state.view = view;
+  state.taskFilter.openMenu = null;
+  document.getElementById('mobileSheetScrim')?.classList.add('hidden');
   closeMobileSidebar();
   renderAll();
 }
@@ -4279,6 +4425,7 @@ function wireGlobalEvents() {
   });
   document.getElementById('syncStatusPill').addEventListener('click', () => openSettingsModal('github'));
   document.getElementById('globalNewTaskBtn').addEventListener('click', () => openTaskModal(null));
+  document.getElementById('mobileFabNewTaskBtn')?.addEventListener('click', () => openTaskModal(null));
   document.getElementById('refreshAllBtn').addEventListener('click', () => {
     toast('Refreshing GitHub data...');
     loadAllData(true);
@@ -4314,8 +4461,10 @@ function wireGlobalEvents() {
       document.querySelectorAll('.filter-dropdown-menu').forEach((m) => m.classList.add('hidden'));
       document.querySelectorAll('[aria-haspopup="menu"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
     }
+    document.getElementById('mobileSheetScrim')?.classList.add('hidden');
   };
 
+  document.getElementById('mobileSheetScrim')?.addEventListener('click', closeTaskDropdowns);
   window.addEventListener('click', closeTaskDropdowns);
 
   window.addEventListener('keydown', (e) => {
