@@ -259,6 +259,338 @@ function toast(msg, kind = 'ok') {
   setTimeout(() => el.remove(), 3600);
 }
 
+// ============================================================================
+// Unified Global Popover Menu, Custom Select Enhancer & Date Picker Popover
+// ============================================================================
+let activePopoverAnchor = null;
+
+function closeGlobalPopover() {
+  const pop = document.getElementById('globalPopoverMenu');
+  if (pop) {
+    pop.classList.add('hidden');
+    pop.innerHTML = '';
+    pop.style.top = '';
+    pop.style.left = '';
+    pop.style.minWidth = '';
+  }
+  document.getElementById('popoverScrim')?.classList.add('hidden');
+  if (activePopoverAnchor) {
+    activePopoverAnchor.classList.remove('is-open');
+    activePopoverAnchor.setAttribute('aria-expanded', 'false');
+    activePopoverAnchor = null;
+  }
+}
+
+function positionGlobalPopover(pop, anchorEl, preferredWidth = 200) {
+  if (window.innerWidth <= 820) {
+    pop.style.top = '';
+    pop.style.left = '';
+    pop.style.minWidth = '';
+    document.getElementById('popoverScrim')?.classList.remove('hidden');
+    return;
+  }
+  document.getElementById('popoverScrim')?.classList.add('hidden');
+  const rect = anchorEl.getBoundingClientRect();
+  const minW = Math.max(preferredWidth, Math.min(rect.width, 300));
+  pop.style.minWidth = `${minW}px`;
+  pop.style.top = '0px';
+  pop.style.left = '0px';
+
+  const popW = pop.offsetWidth || minW;
+  const popH = pop.offsetHeight || 220;
+  const margin = 10;
+  let left = rect.left;
+  if (left + popW > window.innerWidth - margin) {
+    left = Math.max(margin, rect.right - popW);
+  }
+  if (left < margin) left = margin;
+
+  let top = rect.bottom + 6;
+  if (top + popH > window.innerHeight - margin) {
+    const above = rect.top - popH - 6;
+    top = above >= margin ? above : Math.max(margin, window.innerHeight - popH - margin);
+  }
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function openPopoverMenu({ anchorEl, title = '', items = [], currentValue = '', searchable = false, width = 204, onSelect }) {
+  const pop = document.getElementById('globalPopoverMenu');
+  if (!pop || !anchorEl) return;
+
+  // Toggle closed if clicking the same anchor again
+  if (!pop.classList.contains('hidden') && activePopoverAnchor === anchorEl) {
+    closeGlobalPopover();
+    return;
+  }
+
+  closeGlobalPopover();
+  // Close any open Tasks inline dropdown menu too
+  if (state.taskFilter.openMenu) {
+    state.taskFilter.openMenu = null;
+    document.querySelectorAll('.filter-dropdown-menu').forEach((m) => m.classList.add('hidden'));
+    document.querySelectorAll('[aria-haspopup="menu"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+    document.getElementById('mobileSheetScrim')?.classList.add('hidden');
+  }
+
+  activePopoverAnchor = anchorEl;
+  anchorEl.classList.add('is-open');
+  anchorEl.setAttribute('aria-expanded', 'true');
+
+  const renderItems = (query = '') => {
+    const q = String(query || '').trim().toLowerCase();
+    const visible = items.filter((it) => !q || String(it.label || '').toLowerCase().includes(q));
+    if (!visible.length) {
+      return '<div style="padding:10px;font-size:12px;color:var(--text-muted);text-align:center;">No matching options</div>';
+    }
+    return visible
+      .map((it) => {
+        const isSelected = String(it.value) === String(currentValue);
+        return `
+          <button type="button" role="menuitemradio" aria-checked="${isSelected}" class="filter-dropdown-item ${isSelected ? 'active' : ''}" data-pop-val="${escapeHtml(it.value)}">
+            <span class="pop-item-left">
+              ${it.dotColor ? `<span class="lang-dot" style="background:${it.dotColor};width:7px;height:7px;" aria-hidden="true"></span>` : ''}
+              <span class="pop-item-label">${escapeHtml(it.label)}</span>
+            </span>
+            <span class="pop-item-right">
+              ${it.meta !== undefined && it.meta !== '' ? `<span class="muted-chip">${escapeHtml(String(it.meta))}</span>` : ''}
+              ${isSelected ? '<span class="pop-check" aria-hidden="true">✓</span>' : ''}
+            </span>
+          </button>`;
+      })
+      .join('');
+  };
+
+  pop.innerHTML = `
+    ${title ? `<div class="global-popover-title">${escapeHtml(title)}</div>` : ''}
+    ${searchable ? `<input type="search" class="glass-input" id="globalPopoverSearch" placeholder="Search&hellip;" aria-label="Search options" />` : ''}
+    <div class="global-popover-list" id="globalPopoverList">
+      ${renderItems('')}
+    </div>
+  `;
+  pop.classList.remove('hidden');
+  positionGlobalPopover(pop, anchorEl, width);
+
+  const bindButtons = () => {
+    pop.querySelectorAll('[data-pop-val]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const val = btn.dataset.popVal;
+        closeGlobalPopover();
+        if (onSelect) onSelect(val);
+      });
+    });
+  };
+  bindButtons();
+
+  const searchInp = pop.querySelector('#globalPopoverSearch');
+  if (searchInp) {
+    searchInp.addEventListener('input', () => {
+      const listEl = pop.querySelector('#globalPopoverList');
+      if (listEl) {
+        listEl.innerHTML = renderItems(searchInp.value);
+        bindButtons();
+      }
+    });
+    setTimeout(() => searchInp.focus(), 10);
+  }
+}
+
+function openDatePickerPopover({ anchorEl, dateKey = '', dueHour = null, onSave }) {
+  const pop = document.getElementById('globalPopoverMenu');
+  if (!pop || !anchorEl) return;
+
+  if (!pop.classList.contains('hidden') && activePopoverAnchor === anchorEl) {
+    closeGlobalPopover();
+    return;
+  }
+
+  closeGlobalPopover();
+  activePopoverAnchor = anchorEl;
+  anchorEl.classList.add('is-open');
+  anchorEl.setAttribute('aria-expanded', 'true');
+
+  const timeVal =
+    dueHour !== null && dueHour !== undefined && dueHour !== ''
+      ? `${String(Math.floor(Number(dueHour))).padStart(2, '0')}:${String(Math.round((Number(dueHour) % 1) * 60)).padStart(2, '0')}`
+      : '';
+
+  const offsetDate = (days) => {
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+
+  pop.innerHTML = `
+    <div class="date-popover-body">
+      <div class="global-popover-title" style="padding:0;">Due Date &amp; Time</div>
+      <div class="date-popover-shortcuts">
+        <button type="button" class="pill-tab" style="min-height:26px;padding:3px 9px;font-size:11.5px;" data-quick-date="${offsetDate(0)}">Today</button>
+        <button type="button" class="pill-tab" style="min-height:26px;padding:3px 9px;font-size:11.5px;" data-quick-date="${offsetDate(1)}">Tomorrow</button>
+        <button type="button" class="pill-tab" style="min-height:26px;padding:3px 9px;font-size:11.5px;" data-quick-date="${offsetDate(7)}">+1 Week</button>
+      </div>
+      <div class="date-popover-fields">
+        <div class="date-popover-field">
+          <label for="inlineDueDateInput">Date</label>
+          <input type="date" id="inlineDueDateInput" class="glass-input" value="${escapeHtml(dateKey || '')}" />
+        </div>
+        <div class="date-popover-field">
+          <label for="inlineDueTimeInput">Time (optional)</label>
+          <input type="time" id="inlineDueTimeInput" class="glass-input" value="${escapeHtml(timeVal)}" />
+        </div>
+      </div>
+      <div class="date-popover-footer">
+        <button type="button" class="btn btn-ghost btn-xs" id="inlineDueClearBtn">Clear</button>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-ghost btn-xs" id="inlineDueCancelBtn">Cancel</button>
+          <button type="button" class="btn btn-primary btn-xs" id="inlineDueSaveBtn">Save</button>
+        </div>
+      </div>
+    </div>
+  `;
+  pop.classList.remove('hidden');
+  positionGlobalPopover(pop, anchorEl, 268);
+
+  const dateInp = pop.querySelector('#inlineDueDateInput');
+  const timeInp = pop.querySelector('#inlineDueTimeInput');
+
+  const commitDate = (dk, tv) => {
+    let hourNum = null;
+    if (dk && tv && tv.includes(':')) {
+      const [h, m] = tv.split(':').map(Number);
+      if (Number.isFinite(h) && Number.isFinite(m)) {
+        hourNum = Number((h + m / 60).toFixed(2));
+      }
+    }
+    closeGlobalPopover();
+    if (onSave) onSave(dk || null, hourNum);
+  };
+
+  pop.querySelectorAll('[data-quick-date]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      dateInp.value = btn.dataset.quickDate;
+      commitDate(dateInp.value, timeInp.value);
+    });
+  });
+
+  pop.querySelector('#inlineDueClearBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    commitDate(null, '');
+  });
+  pop.querySelector('#inlineDueCancelBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeGlobalPopover();
+  });
+  pop.querySelector('#inlineDueSaveBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    commitDate(dateInp.value, timeInp.value);
+  });
+  dateInp?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitDate(dateInp.value, timeInp.value);
+    }
+  });
+  setTimeout(() => dateInp?.focus(), 10);
+}
+
+function upgradeCustomSelects(root) {
+  if (!root) return;
+  root.querySelectorAll('select.glass-select').forEach((sel) => {
+    if (sel.dataset.customUpgraded === '1') return;
+    sel.dataset.customUpgraded = '1';
+
+    const wrap = document.createElement('div');
+    wrap.className = 'custom-select-wrap';
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+    sel.classList.add('custom-select-native');
+    sel.tabIndex = -1;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'custom-select-trigger';
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.setAttribute('aria-expanded', 'false');
+    if (sel.getAttribute('aria-label')) btn.setAttribute('aria-label', sel.getAttribute('aria-label'));
+
+    const syncLabel = () => {
+      const opt = sel.options[sel.selectedIndex] || sel.options[0];
+      const txt = opt ? opt.textContent : 'Select...';
+      btn.innerHTML = `<span class="custom-select-val">${escapeHtml(txt)}</span><span class="custom-select-caret" aria-hidden="true">▾</span>`;
+    };
+    syncLabel();
+    wrap.appendChild(btn);
+
+    sel.addEventListener('change', syncLabel);
+
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const opts = Array.from(sel.options).map((o) => ({
+        value: o.value,
+        label: o.textContent,
+      }));
+      openPopoverMenu({
+        anchorEl: btn,
+        items: opts,
+        currentValue: sel.value,
+        searchable: opts.length > 8,
+        width: Math.max(186, Math.round(btn.getBoundingClientRect().width)),
+        onSelect: (val) => {
+          sel.value = val;
+          syncLabel();
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        },
+      });
+    });
+  });
+}
+
+async function quickSetProjectStatus(projectId, newStatus) {
+  const key = String(projectId || '').trim();
+  if (!key || key.toLowerCase() === 'unassigned') return;
+  const merged = getMergedProjects().find((x) => x.id.toLowerCase() === key.toLowerCase());
+  const existingOv = (state.projectsDoc.projects || []).find(
+    (p) => (p.id || p.name || '').toLowerCase() === key.toLowerCase()
+  );
+  const base = merged || existingOv || { id: key, name: key, title: key };
+  upsertProjectEntry({
+    ...base,
+    id: base.id || key,
+    name: base.name || key,
+    title: base.title || base.name || key,
+    status: newStatus,
+  });
+  renderAll();
+  const label = newStatus === 'auto' ? 'Auto' : (PROJECT_STATUS_META[newStatus]?.label || newStatus);
+  await saveProjects(`Set project ${base.name || key} status to ${label}`);
+}
+
+function openProjectStatusMenu(anchorEl, projectId) {
+  const key = String(projectId || '').trim();
+  const existingOv = (state.projectsDoc.projects || []).find(
+    (p) => (p.id || p.name || '').toLowerCase() === key.toLowerCase()
+  );
+  const currentRaw = existingOv?.status || 'auto';
+  const items = [
+    { value: 'auto', label: 'Auto (from tasks)', dotColor: '#94a3b8' },
+    { value: 'active', label: 'Active', dotColor: PROJECT_STATUS_META.active.color },
+    { value: 'in_progress', label: 'In Progress', dotColor: PROJECT_STATUS_META.in_progress.color },
+    { value: 'planning', label: 'Planning', dotColor: PROJECT_STATUS_META.planning.color },
+    { value: 'hold', label: 'Hold', dotColor: PROJECT_STATUS_META.hold.color },
+    { value: 'closed', label: 'Closed', dotColor: PROJECT_STATUS_META.closed.color },
+  ];
+  openPopoverMenu({
+    anchorEl,
+    title: `Project Status · ${key}`,
+    items,
+    currentValue: currentRaw,
+    width: 210,
+    onSelect: (val) => quickSetProjectStatus(key, val),
+  });
+}
+
 function deriveTaskBasedProjectStatus(projectId) {
   const key = String(projectId || '').toLowerCase();
   const tasks = (state.tasksDoc.items || []).filter(
@@ -992,6 +1324,7 @@ function renderHomeView(container) {
 
   bindProjectCardEvents(container);
   bindTaskRowEvents(container);
+  upgradeCustomSelects(container);
   container.querySelectorAll('[data-open-chat]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       state.selectedChatId = btn.dataset.openChat;
@@ -1043,7 +1376,10 @@ function renderProjectCardHtml(p, compact = false) {
           </div>
           ${!compact ? `<div class="project-repo-slug">${escapeHtml(p.repo)}${p.private ? ' · private' : ''}</div>` : ''}
         </div>
-        <span class="badge ${stMeta.badgeClass}">${escapeHtml(stMeta.label)}</span>
+        <button type="button" class="badge badge-clickable ${stMeta.badgeClass}" data-change-proj-status="${escapeHtml(p.id)}" aria-haspopup="menu" aria-expanded="false" title="Change project status">
+          <span>${escapeHtml(stMeta.label)}</span>
+          <span class="badge-caret" aria-hidden="true">▾</span>
+        </button>
       </div>
       <p class="project-desc">${escapeHtml(p.notes || 'No project notes yet.')}</p>
       <div class="project-meta-strip">
@@ -1078,21 +1414,22 @@ function renderProjectsView(container) {
   });
 
   const projStatusTabs = [
-    ['all', `All (${allProjects.length})`],
-    ['active', 'Active'],
-    ['in_progress', 'In Progress'],
-    ['planning', 'Planning'],
-    ['hold', 'Hold'],
-    ['closed', 'Closed'],
+    ['all', 'All', allProjects.length, ''],
+    ['active', 'Active', allProjects.filter((p) => getProjectStatusMeta(p.id).key === 'active').length, PROJECT_STATUS_META.active.color],
+    ['in_progress', 'In Progress', allProjects.filter((p) => getProjectStatusMeta(p.id).key === 'in_progress').length, PROJECT_STATUS_META.in_progress.color],
+    ['planning', 'Planning', allProjects.filter((p) => getProjectStatusMeta(p.id).key === 'planning').length, PROJECT_STATUS_META.planning.color],
+    ['hold', 'Hold', allProjects.filter((p) => getProjectStatusMeta(p.id).key === 'hold').length, PROJECT_STATUS_META.hold.color],
+    ['closed', 'Closed', allProjects.filter((p) => getProjectStatusMeta(p.id).key === 'closed').length, PROJECT_STATUS_META.closed.color],
   ];
+  const currentProjStatusLabel = (projStatusTabs.find(([k]) => k === st) || projStatusTabs[0])[1];
 
   container.innerHTML = `
     <h2 class="mobile-view-title">Projects</h2>
     <div class="toolbar-row">
       <div class="pill-tabs">
-        ${projStatusTabs
-          .map(([s, label]) => `<button class="pill-tab ${st === s ? 'active' : ''}" data-p-status="${s}">${label}</button>`)
-          .join('')}
+        <button type="button" class="pill-tab ${st !== 'all' ? 'active' : ''}" id="projStatusFilterBtn" aria-haspopup="menu" aria-expanded="false">
+          Status: ${escapeHtml(currentProjStatusLabel)}&nbsp;<span aria-hidden="true">▾</span>
+        </button>
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <input type="search" id="projectSearchInput" class="glass-input" style="width:210px;" placeholder="Search repositories&hellip;" aria-label="Search repositories" value="${escapeHtml(
@@ -1112,10 +1449,23 @@ function renderProjectsView(container) {
     </div>
   `;
 
-  container.querySelectorAll('[data-p-status]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.projectFilter.status = btn.dataset.pStatus;
-      renderProjectsView(container);
+  container.querySelector('#projStatusFilterBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openPopoverMenu({
+      anchorEl: e.currentTarget,
+      title: 'Filter by Status',
+      items: projStatusTabs.map(([val, label, cnt, dotColor]) => ({
+        value: val,
+        label,
+        meta: cnt,
+        dotColor,
+      })),
+      currentValue: st,
+      width: 210,
+      onSelect: (val) => {
+        state.projectFilter.status = val;
+        renderProjectsView(container);
+      },
     });
   });
 
@@ -1132,6 +1482,13 @@ function bindProjectCardEvents(container) {
     cardEl.addEventListener('click', (e) => {
       if (e.target.closest('button, a')) return;
       openProjectInTasksFolder(cardEl.dataset.openProjectTasks);
+    });
+  });
+
+  container.querySelectorAll('[data-change-proj-status]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openProjectStatusMenu(btn, btn.dataset.changeProjStatus);
     });
   });
 
@@ -1244,11 +1601,17 @@ const COLUMN_FILTER_OPS = {
     { id: 'empty', sym: '∅', label: '∅ No date' },
     { id: 'not_empty', sym: '•', label: '• Has date' },
   ],
-  enum: [
+  select: [
     { id: 'contains', sym: '⊃', label: '⊃ Includes' },
-    { id: 'equals', sym: '=', label: '= Equals' },
-    { id: 'not_equals', sym: '≠', label: '≠ Not equal' },
+    { id: 'equals', sym: '=', label: '= Is' },
+    { id: 'not_equals', sym: '≠', label: '≠ Is not' },
+    { id: 'not_contains', sym: '⊅', label: '⊅ Excludes' },
     { id: 'starts_with', sym: 'A*', label: 'A* Starts with' },
+  ],
+  priority: [
+    { id: 'contains', sym: '⊃', label: '⊃ Includes' },
+    { id: 'equals', sym: '=', label: '= Is' },
+    { id: 'not_equals', sym: '≠', label: '≠ Is not' },
     { id: 'gt', sym: '>', label: '> Higher than' },
     { id: 'gte', sym: '≥', label: '≥ At least' },
     { id: 'lt', sym: '<', label: '< Lower than' },
@@ -1305,15 +1668,15 @@ const TASK_TABLE_COLUMNS = [
   { key: 'done', label: '✓', sortLabel: 'Done', type: 'boolean', placeholder: 'y/n', compact: true, thStyle: 'width:94px;' },
   { key: 'title', label: 'Task', sortLabel: 'Task', type: 'text', placeholder: 'Filter task...' },
   { key: 'project', label: 'Project', sortLabel: 'Project', type: 'text', placeholder: 'Filter...' },
-  { key: 'status', label: 'Status', sortLabel: 'Status', type: 'enum', enumKind: 'taskStatus', placeholder: 'Status...' },
-  { key: 'priority', label: 'Priority', sortLabel: 'Priority', type: 'enum', enumKind: 'priority', placeholder: 'low/high...' },
+  { key: 'status', label: 'Status', sortLabel: 'Status', type: 'select', enumKind: 'taskStatus', placeholder: 'Status...' },
+  { key: 'priority', label: 'Priority', sortLabel: 'Priority', type: 'priority', enumKind: 'priority', placeholder: 'low/high...' },
   { key: 'due', label: 'Due', sortLabel: 'Due', type: 'date', placeholder: 'YYYY-MM-DD' },
   { key: 'tags', label: 'Tags', sortLabel: 'Tags', type: 'tags', placeholder: '#tag...' },
 ];
 
 const FOLDER_TABLE_COLUMNS = [
   { key: 'label', label: 'Project', sortLabel: 'Project', type: 'text', placeholder: 'Filter project...' },
-  { key: 'state', label: 'State', sortLabel: 'State', type: 'enum', enumKind: 'projectState', placeholder: 'State...' },
+  { key: 'state', label: 'State', sortLabel: 'State', type: 'select', enumKind: 'projectState', placeholder: 'State...' },
   { key: 'progress', label: 'Progress', sortLabel: 'Progress', type: 'number', placeholder: '0-100', compact: true },
   { key: 'open', label: 'Open', sortLabel: 'Open', type: 'number', placeholder: 'num', compact: true },
   { key: 'done', label: 'Done', sortLabel: 'Done', type: 'number', placeholder: 'num', compact: true },
@@ -1328,8 +1691,10 @@ function getDefaultFilterOp(type) {
 
 function getFilterStateEntry(filtersMap, colDef) {
   const saved = (filtersMap && filtersMap[colDef.key]) || {};
+  const validOps = COLUMN_FILTER_OPS[colDef.type] || COLUMN_FILTER_OPS.text;
+  const opValid = saved.op && validOps.some((o) => o.id === saved.op);
   return {
-    op: saved.op || getDefaultFilterOp(colDef.type),
+    op: opValid ? saved.op : getDefaultFilterOp(colDef.type),
     val: saved.val ?? '',
   };
 }
@@ -1363,6 +1728,9 @@ function normalizeDateToken(str) {
     const d = new Date(now);
     d.setDate(d.getDate() - 1);
     return fmt(d);
+  }
+  if (/^\d{2}-\d{2}$/.test(clean)) {
+    return `${now.getFullYear()}-${clean}`;
   }
   return clean;
 }
@@ -1452,14 +1820,15 @@ function matchColumnFilter(rawVal, colDef, entry) {
     return true;
   }
 
-  if (colDef.type === 'enum') {
+  if (colDef.type === 'select' || colDef.type === 'priority') {
     const keyL = String(rawVal?.key || '').toLowerCase();
     const labelL = String(rawVal?.label || '').toLowerCase();
     if (op === 'contains') return labelL.includes(qLower) || keyL.includes(qLower);
+    if (op === 'not_contains') return !labelL.includes(qLower) && !keyL.includes(qLower);
     if (op === 'equals') return labelL === qLower || keyL === qLower;
     if (op === 'not_equals') return labelL !== qLower && keyL !== qLower;
     if (op === 'starts_with') return labelL.startsWith(qLower) || keyL.startsWith(qLower);
-    if (['gt', 'gte', 'lt', 'lte'].includes(op)) {
+    if (colDef.type === 'priority' && ['gt', 'gte', 'lt', 'lte'].includes(op)) {
       const meta = ENUM_META[colDef.enumKind];
       const rowRank = meta ? meta.ranks[keyL] : null;
       const qRank = resolveEnumQueryRank(qRaw, colDef.enumKind);
@@ -1577,23 +1946,16 @@ function renderColumnFilterRowHtml(columns, filtersMap, kind) {
                   aria-label="Filter ${escapeHtml(col.sortLabel)}"
                   ${isUnary ? 'disabled' : ''}
                 />
-                <span class="col-filter-op-wrap" title="Filter type (${escapeHtml(col.type)}): ${escapeHtml(selectedOpObj.label)}">
-                  <span class="col-filter-op-badge" aria-hidden="true">${escapeHtml(selectedOpObj.sym || '⊃')}</span>
-                  <select
-                    class="col-filter-op"
-                    data-col-filter-op="${escapeHtml(col.key)}"
-                    data-filter-kind="${escapeHtml(kind)}"
-                    title="Filter type (${escapeHtml(col.type)}): ${escapeHtml(selectedOpObj.label)}"
-                    aria-label="${escapeHtml(col.sortLabel)} filter type"
-                  >
-                    ${ops
-                      .map(
-                        (o) =>
-                          `<option value="${escapeHtml(o.id)}" ${o.id === entry.op ? 'selected' : ''}>${escapeHtml(o.label)}</option>`
-                      )
-                      .join('')}
-                  </select>
-                </span>
+                <button
+                  type="button"
+                  class="col-filter-op-btn"
+                  data-col-filter-op-btn="${escapeHtml(col.key)}"
+                  data-filter-kind="${escapeHtml(kind)}"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  title="Filter type (${escapeHtml(col.type)}): ${escapeHtml(selectedOpObj.label)}"
+                  aria-label="${escapeHtml(col.sortLabel)} filter type: ${escapeHtml(selectedOpObj.label)}"
+                >${escapeHtml(selectedOpObj.sym || '⊃')}</button>
               </div>
             </th>`;
         })
@@ -1833,15 +2195,36 @@ function renderTaskTableRowsHtml(items) {
           <td class="task-body" data-edit-task="${escapeHtml(t.id)}">
             <div class="task-title"${rtl}>${escapeHtml(t.title)}</div>
           </td>
-          <td>${
-            t.projectId
-              ? `<span class="badge"><span class="lang-dot" style="background:${pMeta.color};width:6px;height:6px;"></span>${escapeHtml(t.projectId)}</span>`
-              : '<span style="color:var(--text-muted);">—</span>'
-          }</td>
-          <td><span class="badge state-${stKey === 'idea' ? 'ideas' : stKey}">${escapeHtml(getTaskStatusLabel(stKey))}</span></td>
-          <td><span style="display:inline-flex;align-items:center;gap:6px;text-transform:capitalize;color:var(--text-secondary);"><span class="prio-dot ${prioClass}"></span>${escapeHtml(t.priority || 'none')}</span></td>
-          <td>${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
-          <td>${(t.tags || []).length ? t.tags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
+          <td>
+            <button type="button" class="inline-cell-btn" data-inline-cell="project" data-task-id="${escapeHtml(t.id)}" aria-haspopup="menu" aria-expanded="false" title="Change project">
+              ${
+                t.projectId
+                  ? `<span class="badge"><span class="lang-dot" style="background:${pMeta.color};width:6px;height:6px;" aria-hidden="true"></span>${escapeHtml(t.projectId)}</span>`
+                  : '<span style="color:var(--text-muted);">—</span>'
+              }
+            </button>
+          </td>
+          <td>
+            <button type="button" class="badge badge-clickable state-${stKey === 'idea' ? 'ideas' : stKey}" data-inline-cell="status" data-task-id="${escapeHtml(t.id)}" aria-haspopup="menu" aria-expanded="false" title="Change status">
+              <span>${escapeHtml(getTaskStatusLabel(stKey))}</span>
+              <span class="badge-caret" aria-hidden="true">▾</span>
+            </button>
+          </td>
+          <td>
+            <button type="button" class="inline-cell-btn" data-inline-cell="priority" data-task-id="${escapeHtml(t.id)}" aria-haspopup="menu" aria-expanded="false" title="Change priority">
+              <span style="display:inline-flex;align-items:center;gap:6px;text-transform:capitalize;color:var(--text-secondary);"><span class="prio-dot ${prioClass}" aria-hidden="true"></span>${escapeHtml(t.priority || 'none')}</span>
+            </button>
+          </td>
+          <td>
+            <button type="button" class="inline-cell-btn" data-inline-cell="due" data-task-id="${escapeHtml(t.id)}" aria-haspopup="dialog" aria-expanded="false" title="Change due date">
+              ${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}</span>` : '<span style="color:var(--text-muted);">—</span>'}
+            </button>
+          </td>
+          <td>
+            <button type="button" class="inline-cell-btn" data-inline-cell="tags" data-task-id="${escapeHtml(t.id)}" title="Edit tags">
+              ${(t.tags || []).length ? t.tags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}
+            </button>
+          </td>
           <td style="text-align:right;">
             <div class="task-row-actions" style="justify-content:flex-end;opacity:1;">
               <button type="button" class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck" aria-label="Push to TapDeck">↗</button>
@@ -2040,12 +2423,7 @@ function computeProjectFolderStats(projectLabel, visibleItems) {
   const overdueCount = openTasks.filter(isOverdue).length;
   const completionPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
 
-  const stMeta = getProjectStatusMeta(projectLabel);
-  // If all tasks for this project are done, reflect Closed automatically unless project has 0 tasks
-  const resolvedMeta =
-    totalCount > 0 && openCount === 0
-      ? PROJECT_STATUS_META.closed
-      : stMeta;
+  const resolvedMeta = getProjectStatusMeta(projectLabel);
 
   const datedOpen = openTasks.filter((t) => t.dateKey).sort((a, b) => (a.dateKey || '').localeCompare(b.dateKey || ''));
   const nextDueItem = datedOpen[0] || null;
@@ -2145,7 +2523,12 @@ function renderFolderTableRowsHtml(statsList) {
           <span>${escapeHtml(s.label)}</span>
         </span>
       </td>
-      <td><span class="badge ${s.badgeClass}">${escapeHtml(s.stateLabel)}</span></td>
+      <td>
+        <button type="button" class="badge badge-clickable ${s.badgeClass}" data-change-proj-status="${escapeHtml(s.label)}" aria-haspopup="menu" aria-expanded="false" title="Change project status">
+          <span>${escapeHtml(s.stateLabel)}</span>
+          <span class="badge-caret" aria-hidden="true">▾</span>
+        </button>
+      </td>
       <td>
         <div class="proj-progress-wrap" style="min-width:120px;">
           <div class="proj-progress-track"><div class="proj-progress-fill" style="width:${s.completionPct}%"></div></div>
@@ -2403,7 +2786,10 @@ function renderTasksView(container) {
                     ([val, label, cnt]) => `
                   <button type="button" role="menuitemradio" aria-checked="${f.status === val}" class="filter-dropdown-item ${f.status === val ? 'active' : ''}" data-pick-status="${val}">
                     <span>${label}</span>
-                    <span class="muted-chip">${cnt}</span>
+                    <span class="pop-item-right">
+                      <span class="muted-chip">${cnt}</span>
+                      ${f.status === val ? '<span class="pop-check" aria-hidden="true">✓</span>' : ''}
+                    </span>
                   </button>`
                   )
                   .join('')}
@@ -2423,7 +2809,10 @@ function renderTasksView(container) {
                     ([val, label, cnt]) => `
                   <button type="button" role="menuitemradio" aria-checked="${f.type === val}" class="filter-dropdown-item ${f.type === val ? 'active' : ''}" data-pick-type="${val}">
                     <span>${label}</span>
-                    <span class="muted-chip">${cnt}</span>
+                    <span class="pop-item-right">
+                      <span class="muted-chip">${cnt}</span>
+                      ${f.type === val ? '<span class="pop-check" aria-hidden="true">✓</span>' : ''}
+                    </span>
                   </button>`
                   )
                   .join('')}
@@ -2443,7 +2832,10 @@ function renderTasksView(container) {
               <div class="filter-dropdown-list" id="projectDropdownList">
                 <button type="button" role="menuitemradio" aria-checked="${!state.scopeProjectId}" class="filter-dropdown-item ${!state.scopeProjectId ? 'active' : ''}" data-pick-project="">
                   <span>All&nbsp;Projects</span>
-                  <span class="muted-chip">${all.filter((t) => !t.done).length}</span>
+                  <span class="pop-item-right">
+                    <span class="muted-chip">${all.filter((t) => !t.done).length}</span>
+                    ${!state.scopeProjectId ? '<span class="pop-check" aria-hidden="true">✓</span>' : ''}
+                  </span>
                 </button>
                 ${
                   visibleProjectOptions
@@ -2454,8 +2846,14 @@ function renderTasksView(container) {
                   }" class="filter-dropdown-item ${
                     state.scopeProjectId.toLowerCase() === p.id.toLowerCase() ? 'active' : ''
                   }" data-pick-project="${escapeHtml(p.id)}">
-                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
-                    <span class="muted-chip">${getOpenTaskCountForProject(p.id)}</span>
+                    <span class="pop-item-left">
+                      <span class="lang-dot" style="background:${getProjectStatusMeta(p.id).color};width:6px;height:6px;" aria-hidden="true"></span>
+                      <span class="pop-item-label">${escapeHtml(p.name)}</span>
+                    </span>
+                    <span class="pop-item-right">
+                      <span class="muted-chip">${getOpenTaskCountForProject(p.id)}</span>
+                      ${state.scopeProjectId.toLowerCase() === p.id.toLowerCase() ? '<span class="pop-check" aria-hidden="true">✓</span>' : ''}
+                    </span>
                   </button>`
                     )
                     .join('') || '<div style="padding:8px;font-size:12px;color:var(--text-muted);text-align:center;">No matching projects</div>'
@@ -2573,12 +2971,7 @@ function renderTasksView(container) {
       if (tbody) {
         tbody.innerHTML = renderFolderTableRowsHtml(statsList);
         bindTableStatusButtons(tbody);
-        tbody.querySelectorAll('[data-open-folder]').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            state.taskFilter.activeFolderProject = btn.dataset.openFolder;
-            refreshListOnly();
-          });
-        });
+        bindFolderRowInteractions(tbody);
       }
       const activeCount = countActiveColumnFilters(state.taskFilter.folderTableFilters, FOLDER_TABLE_COLUMNS);
       listHost.querySelectorAll('[data-table-status="folder"]').forEach((bar) => {
@@ -2613,6 +3006,7 @@ function renderTasksView(container) {
       tbody.innerHTML = renderTaskTableRowsHtml(baseItems);
       bindTaskRowEvents(tbody);
       bindTableStatusButtons(tbody);
+      bindTableInlineEdits(tbody);
     });
 
     const activeCount = countActiveColumnFilters(state.taskFilter.tableFilters, TASK_TABLE_COLUMNS);
@@ -2627,9 +3021,183 @@ function renderTasksView(container) {
     });
   };
 
+  const bindFolderRowInteractions = (root) => {
+    root.querySelectorAll('[data-change-proj-status]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openProjectStatusMenu(btn, btn.dataset.changeProjStatus);
+      });
+    });
+    root.querySelectorAll('[data-open-folder]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('[data-change-proj-status]')) return;
+        state.taskFilter.activeFolderProject = el.dataset.openFolder;
+        refreshListOnly();
+      });
+    });
+  };
+
+  const bindTableInlineEdits = (root) => {
+    root.querySelectorAll('[data-inline-cell]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const field = btn.dataset.inlineCell;
+        const taskId = btn.dataset.taskId;
+        const item = (state.tasksDoc.items || []).find((x) => x.id === taskId);
+        if (!item) return;
+
+        if (field === 'status') {
+          const cur = getTaskStatusKey(item);
+          openPopoverMenu({
+            anchorEl: btn,
+            title: 'Status',
+            items: [
+              { value: 'todo', label: 'To Do', dotColor: '#34d399' },
+              { value: 'in_progress', label: 'In Progress', dotColor: '#38bdf8' },
+              { value: 'idea', label: 'Ideas', dotColor: '#a78bfa' },
+              { value: 'hold', label: 'Hold', dotColor: '#fbbf24' },
+              { value: 'closed', label: 'Closed', dotColor: '#64748b' },
+            ],
+            currentValue: cur,
+            width: 192,
+            onSelect: async (val) => {
+              item.status = val === 'closed' ? 'done' : val;
+              item.done = val === 'closed';
+              item.onHold = val === 'hold';
+              item.kind = val === 'idea' ? 'idea' : 'task';
+              item.updatedAt = Date.now();
+              renderAll();
+              await saveTasks(`Update status: ${item.title}`);
+            },
+          });
+          return;
+        }
+
+        if (field === 'priority') {
+          const cur = String(item.priority || 'none').toLowerCase();
+          openPopoverMenu({
+            anchorEl: btn,
+            title: 'Priority',
+            items: [
+              { value: 'high', label: 'High', dotColor: '#fb7185' },
+              { value: 'medium', label: 'Medium', dotColor: '#fbbf24' },
+              { value: 'low', label: 'Low', dotColor: '#38bdf8' },
+              { value: 'none', label: 'None', dotColor: '#64748b' },
+            ],
+            currentValue: cur,
+            width: 184,
+            onSelect: async (val) => {
+              item.priority = val;
+              item.updatedAt = Date.now();
+              renderAll();
+              await saveTasks(`Update priority: ${item.title}`);
+            },
+          });
+          return;
+        }
+
+        if (field === 'project') {
+          const projOpts = getTaskProjectOptions();
+          openPopoverMenu({
+            anchorEl: btn,
+            title: 'Project',
+            searchable: true,
+            items: [
+              { value: '', label: 'None / General', dotColor: '#64748b' },
+              ...projOpts.map((p) => ({
+                value: p.id,
+                label: p.name,
+                dotColor: getProjectStatusMeta(p.id).color,
+              })),
+            ],
+            currentValue: item.projectId || '',
+            width: 230,
+            onSelect: async (val) => {
+              item.projectId = val;
+              item.updatedAt = Date.now();
+              renderAll();
+              await saveTasks(`Update project: ${item.title}`);
+            },
+          });
+          return;
+        }
+
+        if (field === 'due') {
+          openDatePickerPopover({
+            anchorEl: btn,
+            dateKey: item.dateKey || '',
+            dueHour: item.dueHour,
+            onSave: async (newDateKey, newDueHour) => {
+              item.dateKey = newDateKey;
+              item.dueHour = newDueHour;
+              item.updatedAt = Date.now();
+              renderAll();
+              await saveTasks(`Update due date: ${item.title}`);
+            },
+          });
+          return;
+        }
+
+        if (field === 'tags') {
+          const td = btn.closest('td');
+          if (!td || td.querySelector('.inline-cell-input')) return;
+          const origHtml = td.innerHTML;
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.className = 'inline-cell-input';
+          input.value = (item.tags || []).join(', ');
+          input.placeholder = 'tag1, tag2';
+          input.setAttribute('aria-label', 'Edit tags');
+          td.innerHTML = '';
+          td.appendChild(input);
+          input.focus();
+          input.select();
+
+          let doneEdit = false;
+          const commit = async () => {
+            if (doneEdit) return;
+            doneEdit = true;
+            const parsed = input.value
+              .split(',')
+              .map((s) => s.trim().replace(/^#+/, ''))
+              .filter(Boolean);
+            const changed = parsed.join(',') !== (item.tags || []).join(',');
+            if (changed) {
+              item.tags = parsed;
+              item.updatedAt = Date.now();
+              renderAll();
+              await saveTasks(`Update tags: ${item.title}`);
+            } else {
+              td.innerHTML = origHtml;
+              bindTableInlineEdits(td);
+            }
+          };
+          const cancel = () => {
+            if (doneEdit) return;
+            doneEdit = true;
+            td.innerHTML = origHtml;
+            bindTableInlineEdits(td);
+          };
+          input.addEventListener('blur', commit);
+          input.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') {
+              ev.preventDefault();
+              commit();
+            } else if (ev.key === 'Escape') {
+              ev.preventDefault();
+              cancel();
+            }
+          });
+        }
+      });
+    });
+  };
+
   const bindListInteractions = () => {
     bindTaskRowEvents(listHost);
     bindTableStatusButtons(listHost);
+    bindFolderRowInteractions(listHost);
+    bindTableInlineEdits(listHost);
     listHost.querySelectorAll('[data-toggle-group]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.toggleGroup;
@@ -2638,12 +3206,6 @@ function renderTasksView(container) {
         } else {
           state.taskFilter.collapsedGroups.add(key);
         }
-        refreshListOnly();
-      });
-    });
-    listHost.querySelectorAll('[data-open-folder]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.taskFilter.activeFolderProject = btn.dataset.openFolder;
         refreshListOnly();
       });
     });
@@ -2703,46 +3265,51 @@ function renderTasksView(container) {
       });
     });
 
-    listHost.querySelectorAll('[data-col-filter-op]').forEach((sel) => {
-      sel.addEventListener('change', () => {
-        const col = sel.dataset.colFilterOp;
-        const kind = sel.dataset.filterKind;
+    // Unified custom popover menu for column filter operator buttons
+    listHost.querySelectorAll('[data-col-filter-op-btn]').forEach((opBtn) => {
+      opBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const col = opBtn.dataset.colFilterOpBtn;
+        const kind = opBtn.dataset.filterKind;
         const cols = kind === 'folder' ? FOLDER_TABLE_COLUMNS : TASK_TABLE_COLUMNS;
         const colDef = cols.find((c) => c.key === col);
         const map = kind === 'folder' ? state.taskFilter.folderTableFilters : state.taskFilter.tableFilters;
         const prev = getFilterStateEntry(map, colDef);
-        const wasUnary = UNARY_FILTER_OPS.has(prev.op);
-        const isUnary = UNARY_FILTER_OPS.has(sel.value);
-        map[col] = { op: sel.value, val: prev.val };
-
         const ops = COLUMN_FILTER_OPS[colDef.type] || COLUMN_FILTER_OPS.text;
-        const opObj = ops.find((o) => o.id === sel.value) || ops[0];
 
-        listHost
-          .querySelectorAll(`[data-col-filter-op="${col}"][data-filter-kind="${kind}"]`)
-          .forEach((otherSel) => {
-            if (otherSel !== sel) otherSel.value = sel.value;
-            const tip = `Filter type (${colDef.type}): ${opObj.label}`;
-            otherSel.title = tip;
-            const wrap = otherSel.closest('.col-filter-op-wrap');
-            if (wrap) {
-              wrap.title = tip;
-              const badge = wrap.querySelector('.col-filter-op-badge');
-              if (badge) badge.textContent = opObj.sym || '⊃';
-            }
-            const box = otherSel.closest('.col-filter-box');
-            const inp = box?.querySelector('.col-filter-input');
-            if (inp) {
-              inp.disabled = isUnary;
-              inp.placeholder = isUnary ? opObj.label : colDef.placeholder;
-            }
-            box?.classList.toggle('active', isColumnFilterActive(map[col]));
-          });
+        openPopoverMenu({
+          anchorEl: opBtn,
+          title: `${colDef.sortLabel} filter (${colDef.type})`,
+          items: ops.map((o) => ({ value: o.id, label: o.label })),
+          currentValue: prev.op,
+          width: 210,
+          onSelect: (newOp) => {
+            const wasUnary = UNARY_FILTER_OPS.has(prev.op);
+            const isUnary = UNARY_FILTER_OPS.has(newOp);
+            map[col] = { op: newOp, val: prev.val };
+            const opObj = ops.find((o) => o.id === newOp) || ops[0];
 
-        if (wasUnary && !isUnary) {
-          sel.closest('.col-filter-box')?.querySelector('.col-filter-input')?.focus();
-        }
-        refreshTableBodiesOnly(kind);
+            listHost
+              .querySelectorAll(`[data-col-filter-op-btn="${col}"][data-filter-kind="${kind}"]`)
+              .forEach((otherBtn) => {
+                otherBtn.textContent = opObj.sym || '⊃';
+                otherBtn.title = `Filter type (${colDef.type}): ${opObj.label}`;
+                otherBtn.setAttribute('aria-label', `${colDef.sortLabel} filter type: ${opObj.label}`);
+                const box = otherBtn.closest('.col-filter-box');
+                const inp = box?.querySelector('.col-filter-input');
+                if (inp) {
+                  inp.disabled = isUnary;
+                  inp.placeholder = isUnary ? opObj.label : colDef.placeholder;
+                }
+                box?.classList.toggle('active', isColumnFilterActive(map[col]));
+              });
+
+            if (wasUnary && !isUnary) {
+              opBtn.closest('.col-filter-box')?.querySelector('.col-filter-input')?.focus();
+            }
+            refreshTableBodiesOnly(kind);
+          },
+        });
       });
     });
   };
@@ -2752,6 +3319,7 @@ function renderTasksView(container) {
   };
 
   const toggleMenu = (name) => {
+    closeGlobalPopover();
     state.taskFilter.openMenu = state.taskFilter.openMenu === name ? null : name;
     for (const key of ['status', 'type', 'project', 'group', 'view']) {
       const isOpen = state.taskFilter.openMenu === key;
@@ -3258,10 +3826,12 @@ function openModal(html) {
   }
   overlay.classList.remove('hidden');
   bindModalCloseButtons(card);
+  upgradeCustomSelects(card);
   return card;
 }
 
 function closeModal() {
+  closeGlobalPopover();
   const overlay = document.getElementById('modalOverlay');
   if (overlay.classList.contains('hidden')) return;
   overlay.classList.add('hidden');
@@ -4354,6 +4924,7 @@ function setView(view) {
   state.view = view;
   state.taskFilter.openMenu = null;
   document.getElementById('mobileSheetScrim')?.classList.add('hidden');
+  closeGlobalPopover();
   closeMobileSidebar();
   renderAll();
 }
@@ -4462,16 +5033,25 @@ function wireGlobalEvents() {
       document.querySelectorAll('[aria-haspopup="menu"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
     }
     document.getElementById('mobileSheetScrim')?.classList.add('hidden');
+    closeGlobalPopover();
   };
 
+  document.getElementById('globalPopoverMenu')?.addEventListener('click', (e) => e.stopPropagation());
+  document.getElementById('popoverScrim')?.addEventListener('click', closeGlobalPopover);
   document.getElementById('mobileSheetScrim')?.addEventListener('click', closeTaskDropdowns);
   window.addEventListener('click', closeTaskDropdowns);
+  window.addEventListener('resize', closeGlobalPopover);
 
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openCommandPalette();
     } else if (e.key === 'Escape') {
+      const pop = document.getElementById('globalPopoverMenu');
+      if (pop && !pop.classList.contains('hidden')) {
+        closeGlobalPopover();
+        return;
+      }
       closeModal();
       closeMobileSidebar();
       closeTaskDropdowns();
