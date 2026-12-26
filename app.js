@@ -80,9 +80,11 @@ const state = {
     status: 'active', // 'active' | 'overdue' | 'done' | 'all'
     type: 'all', // 'all' | 'task' | 'idea'
     groupBy: loadUiPrefs().taskGroupBy || 'none', // 'none' | 'tag' | 'project'
+    projectMode: loadUiPrefs().taskProjectMode || 'inline', // 'inline' | 'folders'
+    activeFolderProject: null, // project label when drilled into Folders mode
     layout: loadUiPrefs().taskLayout || 'list', // 'list' | 'cards' | 'table' | 'board'
     collapsedGroups: new Set(),
-    openMenu: null, // 'status' | 'type' | 'project' | null
+    openMenu: null, // 'status' | 'type' | 'project' | 'group' | 'view' | null
     projectSearch: '',
   },
   chatFilter: { query: '', status: 'all' },
@@ -1233,9 +1235,114 @@ function getFilteredSortedTasks() {
   return filtered;
 }
 
+function getProjectColorDot(projectName) {
+  const proj = getMergedProjects().find((p) => p.id.toLowerCase() === String(projectName || '').toLowerCase());
+  return LANG_COLORS[proj?.language] || '#38bdf8';
+}
+
+function renderProjectFoldersOuterHtml(items, layout) {
+  const groups = buildTaskGroups(items, 'project');
+  if (!groups.length) return '<div class="empty-state">No projects match these filters.</div>';
+
+  const useCards = layout === 'cards' || layout === 'board';
+
+  if (useCards) {
+    return `
+      <div class="folder-cards-grid">
+        ${groups
+          .map((g) => {
+            const color = getProjectColorDot(g.label);
+            const openCount = g.items.filter((t) => !t.done).length;
+            const highCount = g.items.filter((t) => !t.done && t.priority === 'high').length;
+            const ideaCount = g.items.filter((t) => !t.done && t.kind === 'idea').length;
+            const overdueCount = g.items.filter(isOverdue).length;
+            return `
+            <button type="button" class="folder-card" data-open-folder="${escapeHtml(g.label)}">
+              <div class="folder-card-head">
+                <span class="folder-card-name">
+                  <span class="lang-dot" style="background:${color}"></span>
+                  <span>${escapeHtml(g.label)}</span>
+                </span>
+                <span class="muted-chip">${g.items.length}</span>
+              </div>
+              <div class="folder-card-stats">
+                <span class="badge">${openCount} open</span>
+                ${highCount ? `<span class="badge prio-high">${highCount} high</span>` : ''}
+                ${overdueCount ? `<span class="badge prio-high">${overdueCount} overdue</span>` : ''}
+                ${ideaCount ? `<span class="badge kind-idea">${ideaCount} idea${ideaCount === 1 ? '' : 's'}</span>` : ''}
+              </div>
+              <div class="folder-card-foot">
+                <span>${layout === 'board' ? 'Open project board' : 'Open project tasks'}</span>
+                <span class="folder-card-open">Enter →</span>
+              </div>
+            </button>`;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  // List / Table outer level: clean clickable project rows
+  return `
+    <div class="folder-rows-list">
+      ${groups
+        .map((g) => {
+          const color = getProjectColorDot(g.label);
+          const openCount = g.items.filter((t) => !t.done).length;
+          const highCount = g.items.filter((t) => !t.done && t.priority === 'high').length;
+          const subParts = [`${openCount} open`, highCount ? `${highCount} high priority` : ''].filter(Boolean);
+          return `
+          <button type="button" class="folder-row" data-open-folder="${escapeHtml(g.label)}">
+            <div class="folder-row-left">
+              <span class="lang-dot" style="background:${color}"></span>
+              <div>
+                <div class="folder-row-title">${escapeHtml(g.label)}</div>
+                <div class="folder-row-sub">${escapeHtml(subParts.join(' · '))}</div>
+              </div>
+            </div>
+            <div class="folder-row-right">
+              <span class="muted-chip">${g.items.length}</span>
+              <span>→</span>
+            </div>
+          </button>`;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
 function renderTasksListMarkup(filtered) {
-  const { groupBy, layout, collapsedGroups } = state.taskFilter;
+  const { groupBy, projectMode, activeFolderProject, layout, collapsedGroups } = state.taskFilter;
   if (!filtered.length) return '<div class="empty-state">No tasks match these filters.</div>';
+
+  // Group by Project + Folders drill-in mode
+  if (groupBy === 'project' && projectMode === 'folders') {
+    if (activeFolderProject) {
+      const folderItems = filtered.filter(
+        (t) => (t.projectId || 'Unassigned').toLowerCase() === activeFolderProject.toLowerCase()
+      );
+      const color = getProjectColorDot(activeFolderProject);
+      const innerHtml =
+        layout === 'board'
+          ? renderTaskBoardHtml(folderItems, 'none')
+          : renderItemsInLayout(folderItems, layout);
+      return `
+        <div class="folder-breadcrumb">
+          <div class="folder-crumb-left">
+            <button type="button" class="btn btn-ghost btn-xs" id="backToFoldersBtn">← All Projects</button>
+            <span class="folder-crumb-sep">/</span>
+            <span class="folder-crumb-name">
+              <span class="lang-dot" style="background:${color}"></span>
+              <span>${escapeHtml(activeFolderProject)}</span>
+            </span>
+            <span class="muted-chip">${folderItems.length}</span>
+          </div>
+        </div>
+        ${innerHtml}
+      `;
+    }
+    return renderProjectFoldersOuterHtml(filtered, layout);
+  }
 
   if (layout === 'board') {
     return renderTaskBoardHtml(filtered, groupBy);
@@ -1289,6 +1396,21 @@ function renderTasksView(container) {
     ['idea', 'Ideas', all.filter((t) => t.kind === 'idea').length],
   ];
   const typeLabels = { all: 'Tasks & Ideas', task: 'Tasks', idea: 'Ideas' };
+
+  const groupOptions = [
+    ['none', 'None'],
+    ['project', 'Project'],
+    ['tag', 'Tag'],
+  ];
+  const groupLabels = { none: 'None', project: 'Project', tag: 'Tag' };
+
+  const layoutOptions = [
+    ['list', 'List'],
+    ['cards', 'Cards'],
+    ['table', 'Table'],
+    ['board', 'Board (Kanban)'],
+  ];
+  const layoutLabels = { list: 'List', cards: 'Cards', table: 'Table', board: 'Board' };
 
   container.innerHTML = `
     <div class="toolbar-row">
@@ -1373,21 +1495,61 @@ function renderTasksView(container) {
     </div>
 
     <div class="glass-card panel-section">
-      <!-- Clean Search Bar (Name / Date / Time) + Group By + View Layout Switcher -->
+      <!-- Clean Search Bar (Name / Date / Time) + Group Bubble + Inline/Folders + View Bubble -->
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-bottom:10px;border-bottom:1px solid var(--border-hairline);">
         <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:170px;" placeholder="Search tasks by name, date, or time..." value="${escapeHtml(
           f.query || ''
         )}" />
-        <select class="glass-select" id="taskGroupBySelect" aria-label="Group tasks by" style="width:auto;min-width:138px;">
-          <option value="none" ${f.groupBy === 'none' ? 'selected' : ''}>Group by: None</option>
-          <option value="project" ${f.groupBy === 'project' ? 'selected' : ''}>Group by: Project</option>
-          <option value="tag" ${f.groupBy === 'tag' ? 'selected' : ''}>Group by: Tag</option>
-        </select>
-        <div class="view-switcher" role="group" aria-label="Task view layout">
-          <button type="button" class="view-sw-btn ${f.layout === 'list' ? 'active' : ''}" data-task-layout="list" title="List view">List</button>
-          <button type="button" class="view-sw-btn ${f.layout === 'cards' ? 'active' : ''}" data-task-layout="cards" title="Cards view">Cards</button>
-          <button type="button" class="view-sw-btn ${f.layout === 'table' ? 'active' : ''}" data-task-layout="table" title="Table view">Table</button>
-          <button type="button" class="view-sw-btn ${f.layout === 'board' ? 'active' : ''}" data-task-layout="board" title="Board view">Board</button>
+
+        <!-- Group By Bubble -->
+        <div class="filter-dropdown" data-dd="group">
+          <button type="button" class="pill-tab ${f.groupBy !== 'none' ? 'active' : ''}" id="groupDropdownBtn">
+            Group: ${escapeHtml(groupLabels[f.groupBy] || 'None')} ▾
+          </button>
+          <div class="filter-dropdown-menu align-right ${f.openMenu === 'group' ? '' : 'hidden'}" id="groupDropdownMenu" style="width:176px;">
+            <div class="filter-dropdown-list">
+              ${groupOptions
+                .map(
+                  ([val, label]) => `
+                <button type="button" class="filter-dropdown-item ${f.groupBy === val ? 'active' : ''}" data-pick-group="${val}">
+                  <span>${label}</span>
+                  ${f.groupBy === val ? '<span style="color:var(--accent);">✓</span>' : ''}
+                </button>`
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>
+
+        <!-- Inline | Folders Level Switcher (shown when Group by: Project) -->
+        ${
+          f.groupBy === 'project'
+            ? `
+          <div class="level-switcher" role="group" aria-label="Project group level">
+            <button type="button" class="level-sw-btn ${f.projectMode === 'inline' ? 'active' : ''}" data-project-mode="inline">Inline</button>
+            <button type="button" class="level-sw-btn ${f.projectMode === 'folders' ? 'active' : ''}" data-project-mode="folders">Folders</button>
+          </div>`
+            : ''
+        }
+
+        <!-- View Layout Bubble Dropdown -->
+        <div class="filter-dropdown" data-dd="view">
+          <button type="button" class="pill-tab ${f.layout !== 'list' ? 'active' : ''}" id="viewDropdownBtn">
+            View: ${escapeHtml(layoutLabels[f.layout] || 'List')} ▾
+          </button>
+          <div class="filter-dropdown-menu align-right ${f.openMenu === 'view' ? '' : 'hidden'}" id="viewDropdownMenu" style="width:186px;">
+            <div class="filter-dropdown-list">
+              ${layoutOptions
+                .map(
+                  ([val, label]) => `
+                <button type="button" class="filter-dropdown-item ${f.layout === val ? 'active' : ''}" data-pick-layout="${val}">
+                  <span>${label}</span>
+                  ${f.layout === val ? '<span style="color:var(--accent);">✓</span>' : ''}
+                </button>`
+                )
+                .join('')}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1398,7 +1560,8 @@ function renderTasksView(container) {
   `;
 
   const listHost = container.querySelector('#tasksListHost');
-  const bindGroupToggles = () => {
+  const bindListInteractions = () => {
+    bindTaskRowEvents(listHost);
     listHost.querySelectorAll('[data-toggle-group]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.toggleGroup;
@@ -1410,16 +1573,25 @@ function renderTasksView(container) {
         refreshListOnly();
       });
     });
+    listHost.querySelectorAll('[data-open-folder]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.taskFilter.activeFolderProject = btn.dataset.openFolder;
+        refreshListOnly();
+      });
+    });
+    listHost.querySelector('#backToFoldersBtn')?.addEventListener('click', () => {
+      state.taskFilter.activeFolderProject = null;
+      refreshListOnly();
+    });
   };
   const refreshListOnly = () => {
     listHost.innerHTML = renderTasksListMarkup(getFilteredSortedTasks());
-    bindTaskRowEvents(listHost);
-    bindGroupToggles();
+    bindListInteractions();
   };
 
   const toggleMenu = (name) => {
     state.taskFilter.openMenu = state.taskFilter.openMenu === name ? null : name;
-    for (const key of ['status', 'type', 'project']) {
+    for (const key of ['status', 'type', 'project', 'group', 'view']) {
       container.querySelector(`#${key}DropdownMenu`)?.classList.toggle('hidden', state.taskFilter.openMenu !== key);
     }
     if (state.taskFilter.openMenu === 'project') {
@@ -1427,18 +1599,12 @@ function renderTasksView(container) {
     }
   };
 
-  container.querySelector('#statusDropdownBtn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    toggleMenu('status');
-  });
-  container.querySelector('#typeDropdownBtn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    toggleMenu('type');
-  });
-  container.querySelector('#projectDropdownBtn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    toggleMenu('project');
-  });
+  for (const key of ['status', 'type', 'project', 'group', 'view']) {
+    container.querySelector(`#${key}DropdownBtn`)?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleMenu(key);
+    });
+  }
 
   container.querySelectorAll('.filter-dropdown-menu').forEach((menu) => {
     menu.addEventListener('click', (e) => e.stopPropagation());
@@ -1460,27 +1626,38 @@ function renderTasksView(container) {
     });
   });
 
+  container.querySelectorAll('[data-pick-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.taskFilter.groupBy = btn.dataset.pickGroup;
+      state.taskFilter.activeFolderProject = null;
+      state.taskFilter.openMenu = null;
+      saveUiPrefs({ taskGroupBy: state.taskFilter.groupBy });
+      renderTasksView(container);
+    });
+  });
+
+  container.querySelectorAll('[data-project-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.taskFilter.projectMode = btn.dataset.projectMode;
+      state.taskFilter.activeFolderProject = null;
+      saveUiPrefs({ taskProjectMode: state.taskFilter.projectMode });
+      renderTasksView(container);
+    });
+  });
+
+  container.querySelectorAll('[data-pick-layout]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.taskFilter.layout = btn.dataset.pickLayout;
+      state.taskFilter.openMenu = null;
+      saveUiPrefs({ taskLayout: state.taskFilter.layout });
+      renderTasksView(container);
+    });
+  });
+
   // Search bar updates ONLY the task list so input focus is never lost while typing
   container.querySelector('#taskSearchInput')?.addEventListener('input', (e) => {
     state.taskFilter.query = e.target.value;
     refreshListOnly();
-  });
-
-  container.querySelector('#taskGroupBySelect')?.addEventListener('change', (e) => {
-    state.taskFilter.groupBy = e.target.value;
-    saveUiPrefs({ taskGroupBy: state.taskFilter.groupBy });
-    refreshListOnly();
-  });
-
-  container.querySelectorAll('[data-task-layout]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.taskFilter.layout = btn.dataset.taskLayout;
-      saveUiPrefs({ taskLayout: state.taskFilter.layout });
-      container.querySelectorAll('[data-task-layout]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.taskLayout === state.taskFilter.layout);
-      });
-      refreshListOnly();
-    });
   });
 
   // Project dropdown live search
@@ -1515,6 +1692,7 @@ function renderTasksView(container) {
     container.querySelectorAll('[data-pick-project]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.scopeProjectId = btn.dataset.pickProject;
+        state.taskFilter.activeFolderProject = null;
         state.taskFilter.openMenu = null;
         state.taskFilter.projectSearch = '';
         renderAll();
@@ -1523,12 +1701,20 @@ function renderTasksView(container) {
   }
   bindProjectPickers();
 
-  container.querySelector('#tasksNewBtn')?.addEventListener('click', () => openTaskModal(null));
+  container.querySelector('#tasksNewBtn')?.addEventListener('click', () => {
+    const preProject =
+      state.taskFilter.groupBy === 'project' &&
+      state.taskFilter.projectMode === 'folders' &&
+      state.taskFilter.activeFolderProject &&
+      state.taskFilter.activeFolderProject !== 'Unassigned'
+        ? state.taskFilter.activeFolderProject
+        : state.scopeProjectId || '';
+    openTaskModal(preProject ? { projectId: preProject, kind: 'task', priority: 'medium', status: 'todo' } : null);
+  });
   container.querySelector('#tasksBulkImportBtn')?.addEventListener('click', () => openBulkImportModal());
   container.querySelector('#tasksPullTapDeckBtn')?.addEventListener('click', () => openTapDeckPullModal());
 
-  bindTaskRowEvents(listHost);
-  bindGroupToggles();
+  bindListInteractions();
 }
 
 function bindTaskRowEvents(container) {

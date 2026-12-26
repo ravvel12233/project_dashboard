@@ -696,6 +696,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
   background: rgba(255, 255, 255, 0.96);
   box-shadow: 0 16px 38px rgba(15, 23, 42, 0.14);
 }
+.filter-dropdown-menu.align-right {
+  left: auto;
+  right: 0;
+}
 .filter-dropdown-list {
   max-height: 220px;
   overflow-y: auto;
@@ -777,23 +781,20 @@ button, input, select, textarea { font: inherit; color: inherit; }
   color: var(--text-secondary);
 }
 
-/* Segmented Task View Switcher (List / Cards / Table / Board) */
-.view-switcher {
+/* Compact Inline | Folders Level Switcher */
+.level-switcher {
   display: inline-flex;
   align-items: center;
-  padding: 3px;
+  padding: 2px;
   gap: 2px;
-  border-radius: var(--radius-sm);
+  border-radius: 999px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-input);
   flex-shrink: 0;
 }
-.view-sw-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 9px;
-  border-radius: 7px;
+.level-sw-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
@@ -801,14 +802,119 @@ button, input, select, textarea { font: inherit; color: inherit; }
   font-weight: 600;
   cursor: pointer;
   transition: all 140ms ease;
-  min-height: 29px;
+  min-height: 27px;
 }
-.view-sw-btn:hover { color: var(--text-primary); }
-.view-sw-btn.active {
+.level-sw-btn:hover { color: var(--text-primary); }
+.level-sw-btn.active {
   background: var(--accent-bg);
   border-color: var(--accent-border);
   color: var(--text-primary);
 }
+
+/* Project Folders Outer Level (Cards & Rows) + Drill-In Breadcrumb */
+.folder-breadcrumb {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 2px 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  flex-wrap: wrap;
+}
+.folder-crumb-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.folder-crumb-sep { color: var(--text-muted); font-size: 12px; }
+.folder-crumb-name {
+  font-weight: 650;
+  font-size: 13.5px;
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.folder-rows-list { display: flex; flex-direction: column; gap: 6px; }
+.folder-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: rgba(15, 23, 42, 0.36);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+[data-theme="light"] .folder-row { background: rgba(255, 255, 255, 0.62); }
+.folder-row:hover { background: var(--bg-card-hover); border-color: var(--border-strong); }
+.folder-row-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.folder-row-title { font-weight: 620; font-size: 13.5px; color: var(--text-primary); }
+.folder-row-sub { font-size: 11.5px; color: var(--text-muted); }
+.folder-row-right { display: inline-flex; align-items: center; gap: 10px; flex-shrink: 0; color: var(--text-muted); }
+
+.folder-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(245px, 1fr));
+  gap: 10px;
+}
+.folder-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  padding: 14px 15px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: rgba(15, 23, 42, 0.44);
+  box-shadow: var(--inner-sheen);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease, transform 140ms ease;
+}
+[data-theme="light"] .folder-card { background: rgba(255, 255, 255, 0.68); }
+.folder-card:hover { background: var(--bg-card-hover); border-color: var(--accent-border); }
+.folder-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.folder-card-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 650;
+  font-size: 14px;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.folder-card-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.folder-card-foot {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.folder-card:hover .folder-card-open { color: var(--accent); }
 
 /* Task Cards Layout */
 .task-cards-grid {
@@ -1264,8 +1370,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .stat-value { font-size: 19px; }
   .task-row { padding: 9px 6px; gap: 8px; }
   .task-row-actions { opacity: 1; }
-  .view-switcher { width: 100%; justify-content: space-between; }
-  .view-sw-btn { flex: 1; justify-content: center; }
+  .filter-dropdown-menu.align-right { left: 0; right: auto; }
 
   .quick-add-row { flex-wrap: wrap; }
   .quick-add-row .glass-input { min-width: 100%; }
