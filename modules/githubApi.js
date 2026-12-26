@@ -191,6 +191,39 @@ export async function writeRepoFile({ owner, repo, branch = 'main', path, conten
   };
 }
 
+export async function deleteRepoFile({ owner, repo, branch = 'main', path, message, token, sha = null }) {
+  if (!token) throw new Error('GitHub PAT not configured.');
+  if (!owner || !repo) throw new Error('GitHub owner and repo name are required.');
+
+  const cleanPath = String(path).replace(/^\/+/, '');
+  const resolvedSha = sha || (await getFileSha({ owner, repo, branch, path: cleanPath, token }));
+  if (!resolvedSha) return { ok: true, alreadyMissing: true };
+
+  const url = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${cleanPath
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/')}`;
+
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers: {
+      ...buildHeaders(token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      message: message || `Delete ${cleanPath} via Project Dashboard`,
+      sha: resolvedSha,
+      branch,
+    }),
+  });
+
+  if (!res.ok && res.status !== 404) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || `GitHub delete failed (${res.status})`);
+  }
+  return { ok: true };
+}
+
 export async function verifyGitHubConnection({ owner, repo, token }) {
   if (!token) return { ok: false, message: 'No token provided.' };
   const userRes = await fetch(`${GITHUB_API}/user`, { headers: buildHeaders(token) });

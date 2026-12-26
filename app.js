@@ -1,4 +1,5 @@
 import {
+  deleteRepoFile,
   dispatchGitHubWorkflow,
   fetchGitHubRepos,
   readRepoFile,
@@ -481,6 +482,51 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
   }
 }
 
+async function deleteChatEntry(entry) {
+  if (!entry) return;
+  const ok = window.confirm(`Delete conversation "${entry.title}"?`);
+  if (!ok) return;
+
+  state.chatsIndexDoc.chats = (state.chatsIndexDoc.chats || []).filter((c) => c.id !== entry.id);
+  delete state.chatBodies[entry.path];
+  if (state.selectedChatId === entry.id) {
+    state.selectedChatId = state.chatsIndexDoc.chats[0]?.id || null;
+  }
+  state.chatsIndexDoc.updatedAt = Date.now();
+  renderAll();
+
+  const { owner, repo, branch, token } = state.settings;
+  if (token) {
+    try {
+      await deleteRepoFile({
+        owner,
+        repo,
+        branch,
+        path: entry.path,
+        message: `Delete AI chat: ${entry.title}`,
+        token,
+      });
+    } catch (err) {
+      toast(`Could not delete ${entry.path}: ${err.message}`, 'err');
+    }
+  }
+  await persistDataFile(
+    'data/chats/index.json',
+    JSON.stringify(state.chatsIndexDoc, null, 2) + '\n',
+    `Remove AI chat from index: ${entry.title}`
+  );
+}
+
+async function deleteTaskById(id) {
+  const item = (state.tasksDoc.items || []).find((x) => x.id === id);
+  if (!item) return;
+  const ok = window.confirm(`Delete "${item.title}"?`);
+  if (!ok) return;
+  state.tasksDoc.items = state.tasksDoc.items.filter((x) => x.id !== id);
+  renderAll();
+  await saveTasks(`Delete ${item.kind || 'task'}: ${item.title}`);
+}
+
 // ============================================================================
 // Shell, Theme & Navigation Rendering
 // ============================================================================
@@ -619,42 +665,37 @@ function renderHomeView(container) {
     .slice(0, 7);
 
   container.innerHTML = `
-    <!-- Homepage-Style Compact Live GitHub Stat Strip -->
+    <!-- Homepage-Style Symmetric 4-Tile Stat Strip -->
     <section class="stat-strip" aria-label="Workspace metrics">
       <div class="glass-card interactive stat-tile" data-jump="projects">
         <span class="stat-label">Projects <span>↗</span></span>
         <span class="stat-value">${projects.length}</span>
-        <span class="stat-sub">${state.liveRepos.length ? `${state.liveRepos.length} live from GitHub` : 'Curated · connect PAT for private'}</span>
+        <span class="stat-sub">${state.liveRepos.length ? `${state.liveRepos.length} synced from GitHub` : 'Active repositories'}</span>
       </div>
       <div class="glass-card interactive stat-tile" data-jump="tasks">
         <span class="stat-label">Open Work <span>↗</span></span>
         <span class="stat-value">${openItems.length}</span>
-        <span class="stat-sub">${highCount} high priority · ${openItems.filter((i) => i.kind === 'idea').length} ideas</span>
+        <span class="stat-sub">${highCount} high · ${openItems.filter((i) => i.kind === 'idea').length} idea${openItems.filter((i) => i.kind === 'idea').length === 1 ? '' : 's'}</span>
       </div>
       <div class="glass-card interactive stat-tile" data-jump="tasks-rem">
-        <span class="stat-label">Reminders <span>⏰</span></span>
+        <span class="stat-label">Reminders <span>↗</span></span>
         <span class="stat-value">${scheduled.length}</span>
-        <span class="stat-sub">${overdueCount ? `${overdueCount} overdue` : 'All caught up'}</span>
+        <span class="stat-sub">${overdueCount ? `${overdueCount} overdue` : 'On schedule'}</span>
       </div>
       <div class="glass-card interactive stat-tile" data-jump="chats">
-        <span class="stat-label">Code Chats <span>💬</span></span>
+        <span class="stat-label">Code Chats <span>↗</span></span>
         <span class="stat-value">${chats.length}</span>
-        <span class="stat-sub">Markdown on GitHub</span>
-      </div>
-      <div class="glass-card interactive stat-tile" data-jump="settings">
-        <span class="stat-label">GitHub Hub <span>⚡</span></span>
-        <span class="stat-value" style="font-size:16px;padding-top:4px;">${state.settings.token ? 'Live R/W' : 'Read-Only'}</span>
-        <span class="stat-sub">${state.rateRemaining ? `API quota: ${state.rateRemaining} left` : 'Tap to connect PAT / TapDeck'}</span>
+        <span class="stat-sub">${chats.length ? 'Synced Markdown' : 'Ready for AI repo'}</span>
       </div>
     </section>
 
-    <!-- Main 2-Column Home Grid -->
+    <!-- Main 2-Column Home Grid (Open Sections, Zero Nested-Card Bloat) -->
     <div class="home-grid">
-      <section class="glass-card panel-section">
+      <section class="home-section">
         <div class="section-head">
-          <h2>Pinned &amp; Active Projects</h2>
-          <div style="display:flex;gap:6px;">
-            <button class="btn btn-ghost btn-xs" id="homeAddProjectBtn">+ Project</button>
+          <h2>Pinned Projects</h2>
+          <div style="display:flex;gap:4px;">
+            <button class="btn btn-ghost btn-xs" id="homeAddProjectBtn">+ Add</button>
             <button class="btn btn-ghost btn-xs" data-jump="projects">All (${projects.length}) →</button>
           </div>
         </div>
@@ -663,58 +704,62 @@ function renderHomeView(container) {
         </div>
       </section>
 
-      <section class="glass-card panel-section">
+      <section class="home-section">
         <div class="section-head">
           <h2>Up Next · Work Tasks &amp; Reminders</h2>
-          <div style="display:flex;gap:6px;">
+          <div style="display:flex;gap:4px;">
             <button class="btn btn-ghost btn-xs" id="homePullTapDeckBtn">Pull TapDeck</button>
             <button class="btn btn-ghost btn-xs" data-jump="tasks">All (${openItems.length}) →</button>
           </div>
         </div>
-        <form class="quick-add-row" id="homeQuickAddForm">
-          <input type="text" class="glass-input" id="homeQuickTitle" placeholder="Quick add work task, reminder, or idea..." required />
-          <select class="glass-select" id="homeQuickKind" aria-label="Type">
-            <option value="task">Task</option>
-            <option value="reminder">Reminder</option>
-            <option value="idea">Idea</option>
-          </select>
-          <button type="submit" class="btn btn-primary btn-sm">Add</button>
-        </form>
-        <div class="task-list" id="homeTaskList">
-          ${upNext.map(renderTaskRowHtml).join('') || '<div class="empty-state">All work items complete! Add one above or pull from TapDeck Space.</div>'}
+        <div class="glass-card panel-section">
+          <form class="quick-add-row" id="homeQuickAddForm">
+            <input type="text" class="glass-input" id="homeQuickTitle" placeholder="Quick add work task, reminder, or idea..." required />
+            <select class="glass-select" id="homeQuickKind" aria-label="Type">
+              <option value="task">Task</option>
+              <option value="reminder">Reminder</option>
+              <option value="idea">Idea</option>
+            </select>
+            <button type="submit" class="btn btn-primary btn-sm">Add</button>
+          </form>
+          <div class="task-list" id="homeTaskList">
+            ${upNext.map(renderTaskRowHtml).join('') || '<div class="empty-state">All work items complete.</div>'}
+          </div>
         </div>
       </section>
     </div>
 
-    <!-- Recent Code Conversations Strip -->
-    <section class="glass-card panel-section">
+    ${
+      chats.length > 0
+        ? `
+    <section class="home-section">
       <div class="section-head">
-        <h2>Recent Code Conversations &amp; Plans</h2>
-        <div style="display:flex;gap:6px;">
-          <button class="btn btn-ghost btn-xs" id="homeNewChatBtn">+ New Conversation</button>
-          <button class="btn btn-ghost btn-xs" data-jump="chats">Open Workspace →</button>
+        <h2>Recent Code Conversations</h2>
+        <div style="display:flex;gap:4px;">
+          <button class="btn btn-ghost btn-xs" id="homeNewChatBtn">+ New</button>
+          <button class="btn btn-ghost btn-xs" data-jump="chats">All (${chats.length}) →</button>
         </div>
       </div>
       <div class="projects-grid compact">
-        ${
-          chats
-            .slice(0, 4)
-            .map(
-              (c) => `
-          <button class="chat-item" data-open-chat="${escapeHtml(c.id)}">
+        ${chats
+          .slice(0, 4)
+          .map(
+            (c) => `
+          <button class="glass-card interactive chat-item" data-open-chat="${escapeHtml(c.id)}">
             <div class="chat-item-title">${escapeHtml(c.title)}</div>
             <div class="chat-item-summary">${escapeHtml(c.summary || c.path)}</div>
             <div class="chat-item-meta">
-              <span class="badge">${escapeHtml(c.project || 'general')}</span>
-              <span class="badge">${escapeHtml(c.status || 'active')}</span>
+              <span>${escapeHtml(c.project || 'general')}</span>
+              <span>·</span>
               <span>${escapeHtml(c.updated || '')}</span>
             </div>
           </button>`
-            )
-            .join('') || '<div class="empty-state">No Markdown conversations yet in data/chats/.</div>'
-        }
+          )
+          .join('')}
       </div>
-    </section>
+    </section>`
+        : ''
+    }
   `;
 
   // Bind Home events
@@ -770,6 +815,13 @@ function renderProjectCardHtml(p, compact = false) {
   const statusClass = `badge-${p.status || 'active'}`;
   const isScoped = state.scopeProjectId.toLowerCase() === p.id.toLowerCase();
 
+  const metaParts = [
+    p.language || '',
+    p.isLiveGitHub && p.stars ? `★ ${p.stars}` : '',
+    p.pushedAt ? relativeTime(p.pushedAt) : '',
+    `${openTasks} open`,
+  ].filter(Boolean);
+
   return `
     <article class="glass-card interactive project-card">
       <div class="project-card-top">
@@ -778,33 +830,22 @@ function renderProjectCardHtml(p, compact = false) {
             <span class="lang-dot" style="background:${color}"></span>
             <span title="${escapeHtml(p.title)}">${escapeHtml(p.title)}</span>
           </div>
-          <div class="project-repo-slug">${escapeHtml(p.repo)}${p.private ? ' · private' : ''}</div>
+          ${!compact ? `<div class="project-repo-slug">${escapeHtml(p.repo)}${p.private ? ' · private' : ''}</div>` : ''}
         </div>
         <span class="badge ${statusClass}">${escapeHtml(p.status || 'active')}</span>
       </div>
-      <p class="project-desc">${escapeHtml(p.notes || 'No project summary yet.')}</p>
+      <p class="project-desc">${escapeHtml(p.notes || 'No project notes yet.')}</p>
       <div class="project-meta-strip">
-        ${p.language ? `<span>${escapeHtml(p.language)}</span>` : ''}
-        ${p.isLiveGitHub ? `<span>★ ${p.stars}</span>` : '<span>curated</span>'}
-        ${p.pushedAt ? `<span>${relativeTime(p.pushedAt)}</span>` : ''}
-        <span>${openTasks} open task${openTasks === 1 ? '' : 's'}</span>
-      </div>
-      <div class="project-actions-row">
-        <div style="display:flex;gap:4px;flex-wrap:wrap;">
+        <span>${escapeHtml(metaParts.join(' · '))}</span>
+        <div style="margin-left:auto;display:flex;gap:3px;align-items:center;">
           <button class="btn btn-xs ${isScoped ? 'btn-primary' : 'btn-ghost'}" data-scope-project="${escapeHtml(p.id)}">
-            ${isScoped ? 'Scoped ✓' : 'Filter'}
+            ${isScoped ? 'Scoped' : 'Filter'}
           </button>
-          ${p.htmlUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.htmlUrl)}" target="_blank" rel="noopener">GitHub ↗</a>` : ''}
-          ${p.liveUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.liveUrl)}" target="_blank" rel="noopener">Live ↗</a>` : ''}
+          ${p.htmlUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.htmlUrl)}" target="_blank" rel="noopener" title="Open on GitHub">GitHub ↗</a>` : ''}
+          ${p.liveUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.liveUrl)}" target="_blank" rel="noopener" title="Open Live URL">Live ↗</a>` : ''}
+          ${!compact ? `<button class="icon-btn btn-xs" data-pin-toggle="${escapeHtml(p.id)}" title="${p.pinned ? 'Unpin' : 'Pin'}">${p.pinned ? '★' : '☆'}</button>` : ''}
+          <button class="icon-btn btn-xs" data-edit-project="${escapeHtml(p.id)}" title="Edit project details">✎</button>
         </div>
-        ${
-          !compact
-            ? `<div style="display:flex;gap:4px;">
-                <button class="icon-btn btn-xs" data-pin-toggle="${escapeHtml(p.id)}" title="${p.pinned ? 'Unpin' : 'Pin'}">${p.pinned ? '★' : '☆'}</button>
-                <button class="icon-btn btn-xs" data-edit-project="${escapeHtml(p.id)}" title="Edit project notes">✎</button>
-              </div>`
-            : `<button class="icon-btn btn-xs" data-edit-project="${escapeHtml(p.id)}" title="Edit">✎</button>`
-        }
       </div>
     </article>
   `;
@@ -837,20 +878,12 @@ function renderProjectsView(container) {
           .join('')}
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <input type="search" id="projectSearchInput" class="glass-input" style="width:210px;" placeholder="Search repos..." value="${escapeHtml(
+        <input type="search" id="projectSearchInput" class="glass-input" style="width:200px;" placeholder="Search projects..." value="${escapeHtml(
           state.projectFilter.query
         )}" />
         <button class="btn btn-primary btn-sm" id="addProjectBtn">+ Add Project</button>
       </div>
     </div>
-    ${
-      !state.settings.token
-        ? `<div class="glass-card" style="padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-            <span style="font-size:12.5px;color:var(--text-secondary);">Showing curated + public repos. Connect a GitHub PAT in Settings to automatically list <strong>private repos</strong> (like <code>tapdeck-mobile</code>) and commit edits directly from phone.</span>
-            <button class="btn btn-sm" id="projConnectPatBtn">Connect GitHub</button>
-          </div>`
-        : ''
-    }
     <div class="projects-grid">
       ${filtered.map((p) => renderProjectCardHtml(p, false)).join('') || '<div class="empty-state">No projects match your filter.</div>'}
     </div>
@@ -929,36 +962,35 @@ function renderTaskRowHtml(t) {
   const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
   const dueStr = formatDue(t);
   const overdue = isOverdue(t);
-  const kindBadge =
-    t.kind === 'reminder'
-      ? '<span class="badge kind-reminder">Reminder</span>'
-      : t.kind === 'idea'
-      ? '<span class="badge kind-idea">Idea</span>'
-      : '';
-  const prioBadge =
-    t.priority && t.priority !== 'none'
-      ? `<span class="badge prio-${t.priority}">${escapeHtml(t.priority)}</span>`
-      : '';
+  const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
+  const metaChunks = [];
+  if (t.kind === 'reminder') metaChunks.push('<span class="task-kind-tag reminder">Reminder</span>');
+  else if (t.kind === 'idea') metaChunks.push('<span class="task-kind-tag idea">Idea</span>');
+  if (t.projectId) metaChunks.push(`<span>${escapeHtml(t.projectId)}</span>`);
+  if (dueStr) metaChunks.push(`<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}${overdue ? ' · overdue' : ''}</span>`);
+  if (t.status === 'in_progress' && !t.done) metaChunks.push('<span>In progress</span>');
+  if ((t.tags || []).length) metaChunks.push(`<span>${t.tags.map((tg) => `#${escapeHtml(tg)}`).join(' ')}</span>`);
 
   return `
     <div class="task-row ${t.done ? 'is-done' : ''}" data-task-id="${escapeHtml(t.id)}">
       <button class="task-check ${t.done ? 'checked' : ''}" data-toggle-task="${escapeHtml(t.id)}" aria-label="Toggle done">
         ${t.done ? '✓' : ''}
       </button>
+      <span class="prio-dot ${prioClass}" title="Priority: ${escapeHtml(t.priority || 'none')}"></span>
       <div class="task-body" data-edit-task="${escapeHtml(t.id)}">
         <div class="task-title"${rtl}>${escapeHtml(t.title)}</div>
-        <div class="task-meta">
-          ${kindBadge}
-          ${prioBadge}
-          ${t.projectId ? `<span class="badge">${escapeHtml(t.projectId)}</span>` : ''}
-          ${t.status && t.status !== 'todo' && !t.done ? `<span class="badge">${escapeHtml(t.status.replace('_', ' '))}</span>` : ''}
-          ${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">📅 ${escapeHtml(dueStr)}${overdue ? ' · overdue' : ''}</span>` : ''}
-          ${(t.tags || []).map((tag) => `<span class="muted-chip">#${escapeHtml(tag)}</span>`).join('')}
-        </div>
+        ${metaChunks.length ? `<div class="task-meta">${metaChunks.join('<span class="task-meta-sep">·</span>')}</div>` : ''}
       </div>
       <div class="task-row-actions">
-        <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push item to TapDeck">↗</button>
-        <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit">✎</button>
+        <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck" aria-label="Push to TapDeck">↗</button>
+        <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit" aria-label="Edit">✎</button>
+        <button class="icon-btn btn-xs danger-icon" data-delete-task="${escapeHtml(t.id)}" title="Delete" aria-label="Delete">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="3 6 5 6 21 6"></polyline>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+            <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+          </svg>
+        </button>
       </div>
     </div>
   `;
@@ -1028,7 +1060,7 @@ function renderTasksView(container) {
       </div>
     </div>
 
-    <div class="glass-card panel-section" style="margin-bottom:14px;">
+    <div class="glass-card panel-section">
       <form class="quick-add-row" id="tasksQuickForm">
         <input type="text" class="glass-input" id="tasksQuickTitle" placeholder="Add work task, reminder, or idea..." required />
         <select class="glass-select" id="tasksQuickKind">
@@ -1056,8 +1088,8 @@ function renderTasksView(container) {
         <button type="submit" class="btn btn-primary btn-sm">Add</button>
       </form>
 
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:180px;" placeholder="Filter by title, tag, notes..." value="${escapeHtml(
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-bottom:8px;border-bottom:1px solid var(--border-hairline);">
+        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:170px;" placeholder="Filter tasks..." value="${escapeHtml(
           f.query
         )}" />
         <select class="glass-select" id="taskPrioFilter" style="width:auto;">
@@ -1069,16 +1101,11 @@ function renderTasksView(container) {
         <select class="glass-select" id="taskSortSelect" style="width:auto;">
           <option value="smart" ${f.sort === 'smart' ? 'selected' : ''}>Sort: Smart</option>
           <option value="date" ${f.sort === 'date' ? 'selected' : ''}>Sort: Due Date</option>
-          <option value="updated" ${f.sort === 'updated' ? 'selected' : ''}>Sort: Recently Updated</option>
+          <option value="updated" ${f.sort === 'updated' ? 'selected' : ''}>Sort: Updated</option>
         </select>
+        <button class="btn btn-ghost btn-xs" id="exportTasksJsonBtn" title="Download tasks.json">Export</button>
       </div>
-    </div>
 
-    <div class="glass-card panel-section">
-      <div class="section-head">
-        <h2>Work Items (${filtered.length})</h2>
-        <button class="btn btn-ghost btn-xs" id="exportTasksJsonBtn">Export JSON</button>
-      </div>
       <div class="task-list">
         ${filtered.map(renderTaskRowHtml).join('') || '<div class="empty-state">No work tasks match these filters.</div>'}
       </div>
@@ -1157,6 +1184,13 @@ function bindTaskRowEvents(container) {
       e.stopPropagation();
       const item = (state.tasksDoc.items || []).find((x) => x.id === btn.dataset.pushTd);
       if (item) openPushToTapDeckModal(item);
+    });
+  });
+
+  container.querySelectorAll('[data-delete-task]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteTaskById(btn.dataset.deleteTask);
     });
   });
 }
@@ -1289,24 +1323,25 @@ function renderFullChatsView(container) {
               </div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button class="btn btn-sm" id="editSelectedChatBtn">Edit Markdown</button>
+              <button class="btn btn-sm" id="editSelectedChatBtn">Edit</button>
               <button class="btn btn-ghost btn-sm" id="extractChatTaskBtn">+ To Task</button>
+              <button class="btn btn-danger btn-sm" id="deleteSelectedChatBtn">Delete</button>
             </div>
           </div>
 
           <!-- Step 6: Execute Plan / Antigravity-Style Runner Strip -->
           <div class="chat-exec-bar">
-            <strong style="font-size:12px;">Plan &amp; Execution:</strong>
-            <button class="btn btn-primary btn-xs" id="copyExecPromptBtn">Copy Antigravity Prompt</button>
-            <button class="btn btn-xs" id="dispatchWorkflowBtn">Run GitHub Workflow</button>
-            <button class="btn btn-xs" id="sendLocalRunnerBtn">Send to Local Runner</button>
+            <span style="font-size:11.5px;color:var(--text-muted);font-weight:600;">Run:</span>
+            <button class="btn btn-primary btn-xs" id="copyExecPromptBtn">Copy Prompt</button>
+            <button class="btn btn-xs" id="dispatchWorkflowBtn">Run Workflow</button>
+            <button class="btn btn-xs" id="sendLocalRunnerBtn">Local Runner</button>
           </div>
 
           <div class="md-content">
             ${loaded ? renderMarkdown(loaded.body) : '<p style="color:var(--text-muted);">Loading conversation...</p>'}
           </div>
         `
-            : '<div class="empty-state">Select a conversation or create a new plan/chat.</div>'
+            : '<div class="empty-state">No code conversations yet.<br/>Click <strong>+ New</strong> or connect your <strong>AI Conversations</strong> GitHub repo later.</div>'
         }
       </section>
     </div>
@@ -1335,6 +1370,9 @@ function renderFullChatsView(container) {
     container.querySelector('#editSelectedChatBtn')?.addEventListener('click', async () => {
       await ensureChatLoaded(selected.id);
       openChatEditorModal(selected);
+    });
+    container.querySelector('#deleteSelectedChatBtn')?.addEventListener('click', () => {
+      deleteChatEntry(selected);
     });
     container.querySelector('#extractChatTaskBtn')?.addEventListener('click', () => {
       openTaskModal({
@@ -1435,8 +1473,9 @@ function renderRightChatsPanel() {
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;">
           <strong style="font-size:12.5px;">Preview</strong>
           <div style="display:flex;gap:4px;">
-            <button class="btn btn-ghost btn-xs" id="rpCopyPromptBtn">Copy Prompt</button>
-            <button class="btn btn-ghost btn-xs" id="rpOpenFullBtn">Full View ↗</button>
+            <button class="btn btn-ghost btn-xs" id="rpCopyPromptBtn">Copy</button>
+            <button class="btn btn-ghost btn-xs" id="rpOpenFullBtn">Open ↗</button>
+            <button class="btn btn-danger btn-xs" id="rpDeleteChatBtn">Delete</button>
           </div>
         </div>
         <div class="md-content" style="font-size:12.5px;">
@@ -1457,6 +1496,9 @@ function renderRightChatsPanel() {
   });
 
   bodyEl.querySelector('#rpOpenFullBtn')?.addEventListener('click', () => setView('chats'));
+  bodyEl.querySelector('#rpDeleteChatBtn')?.addEventListener('click', () => {
+    if (selected) deleteChatEntry(selected);
+  });
   bodyEl.querySelector('#rpCopyPromptBtn')?.addEventListener('click', async () => {
     if (!selected) return;
     await ensureChatLoaded(selected.id);
@@ -1873,11 +1915,17 @@ function openChatEditorModal(existing) {
         <textarea class="glass-textarea mono" name="body" required placeholder="# Goal&#10;&#10;- [ ] Step 1&#10;- [ ] Step 2">${escapeHtml(loadedBody)}</textarea>
       </div>
       <div class="modal-footer full" style="grid-column:1/-1;">
+        ${isEdit ? '<button type="button" class="btn btn-danger btn-sm" id="deleteChatModalBtn" style="margin-right:auto;">Delete</button>' : ''}
         <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
         <button type="submit" class="btn btn-primary btn-sm">Save Markdown</button>
       </div>
     </form>
   `);
+
+  card.querySelector('#deleteChatModalBtn')?.addEventListener('click', async () => {
+    closeModal();
+    await deleteChatEntry(existing);
+  });
 
   card.querySelector('#chatModalForm').addEventListener('submit', async (e) => {
     e.preventDefault();
