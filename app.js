@@ -75,7 +75,7 @@ const state = {
   selectedChatId: null,
   rightPanelSearch: '',
   projectFilter: { query: '', status: 'all', layout: 'grid' },
-  taskFilter: { query: '', tab: 'active', priority: 'all', sort: 'smart' },
+  taskFilter: { tab: 'active', priority: 'all', sort: 'smart', groupBy: 'none', projectMenuOpen: false, projectSearch: '' },
   chatFilter: { query: '', status: 'all' },
   tapdeckSession: loadTapDeckSession(),
   tapdeckSnapshot: null,
@@ -227,56 +227,39 @@ function toast(msg, kind = 'ok') {
 }
 
 function getMergedProjects() {
-  const byId = new Map();
+  // Projects tab pulls strictly from live GitHub repositories.
+  // data/projects.json acts purely as optional metadata overrides (pinned, status, notes, liveUrl) for matching repos.
+  const overrides = new Map();
+  for (const p of state.projectsDoc.projects || []) {
+    const k1 = (p.id || p.name || '').toLowerCase();
+    const k2 = (p.repo || '').toLowerCase();
+    if (k1) overrides.set(k1, p);
+    if (k2) overrides.set(k2, p);
+  }
 
-  // Start with live GitHub repos
-  for (const r of state.liveRepos) {
-    const id = r.name;
-    byId.set(id.toLowerCase(), {
-      id,
+  const list = (state.liveRepos || []).map((r) => {
+    const ov = overrides.get(r.name.toLowerCase()) || overrides.get(String(r.fullName || '').toLowerCase()) || null;
+    return {
+      id: r.name,
       name: r.name,
-      title: r.name,
+      title: ov?.title || r.name,
       repo: r.fullName,
       htmlUrl: r.htmlUrl,
-      liveUrl: r.homepage || '',
-      language: r.language || '',
+      liveUrl: ov?.liveUrl || r.homepage || '',
+      language: r.language || ov?.language || '',
       stars: r.stars || 0,
       openIssues: r.openIssues || 0,
       private: r.private,
       defaultBranch: r.defaultBranch || 'main',
       pushedAt: r.pushedAt || '',
-      status: r.archived ? 'archived' : 'active',
-      pinned: false,
-      notes: r.description || '',
-      tags: r.topics || [],
+      status: ov?.status || (r.archived ? 'archived' : 'active'),
+      pinned: Boolean(ov?.pinned),
+      notes: ov?.notes || r.description || '',
+      tags: Array.from(new Set([...(ov?.tags || []), ...(r.topics || [])])),
       isLiveGitHub: true,
-    });
-  }
+    };
+  });
 
-  // Merge curated overrides from data/projects.json
-  for (const p of state.projectsDoc.projects || []) {
-    const key = (p.id || p.name || '').toLowerCase();
-    const existing = byId.get(key);
-    const repoSlug = p.repo || existing?.repo || `${state.settings.githubUsername || state.settings.owner}/${p.name || p.id}`;
-    byId.set(key, {
-      ...(existing || {}),
-      ...p,
-      id: p.id || existing?.id || p.name,
-      name: p.name || existing?.name || p.id,
-      title: p.title || existing?.title || p.name || p.id,
-      repo: repoSlug,
-      htmlUrl: existing?.htmlUrl || (repoSlug.includes('/') ? `https://github.com/${repoSlug}` : ''),
-      liveUrl: p.liveUrl || existing?.liveUrl || '',
-      language: existing?.language || p.language || '',
-      notes: p.notes || existing?.notes || '',
-      tags: Array.from(new Set([...(p.tags || []), ...(existing?.tags || [])])),
-      status: p.status || existing?.status || 'active',
-      pinned: Boolean(p.pinned),
-      isLiveGitHub: Boolean(existing?.isLiveGitHub),
-    });
-  }
-
-  const list = Array.from(byId.values());
   list.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     const ta = a.pushedAt ? new Date(a.pushedAt).getTime() : 0;
@@ -285,6 +268,20 @@ function getMergedProjects() {
     return a.title.localeCompare(b.title);
   });
   return list;
+}
+
+function getTaskProjectOptions() {
+  const seen = new Map();
+  for (const p of getMergedProjects()) {
+    seen.set(p.id.toLowerCase(), { id: p.id, name: p.name });
+  }
+  for (const t of state.tasksDoc.items || []) {
+    const pid = String(t.projectId || '').trim();
+    if (pid && !seen.has(pid.toLowerCase())) {
+      seen.set(pid.toLowerCase(), { id: pid, name: pid });
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function getOpenTaskCountForProject(projectId) {
@@ -575,7 +572,7 @@ function renderSidebarAndChrome() {
   const titles = {
     home: 'Home',
     projects: 'Projects',
-    tasks: 'Tasks & Reminders',
+    tasks: 'Tasks',
     chats: 'Code Conversations',
   };
   document.getElementById('topbarTitle').textContent = titles[state.view] || 'Work Hub';
@@ -644,7 +641,7 @@ function renderHomeView(container) {
   );
   const openItems = allItems.filter((t) => !t.done);
   const highCount = openItems.filter((t) => t.priority === 'high').length;
-  const scheduled = openItems.filter((t) => t.dateKey || t.kind === 'reminder');
+  const scheduled = openItems.filter((t) => Boolean(t.dateKey));
   const overdueCount = openItems.filter(isOverdue).length;
   const chats = (state.chatsIndexDoc.chats || []).filter(
     (c) => !state.scopeProjectId || String(c.project || '').toLowerCase() === state.scopeProjectId.toLowerCase()
@@ -670,15 +667,15 @@ function renderHomeView(container) {
       <div class="glass-card interactive stat-tile" data-jump="projects">
         <span class="stat-label">Projects <span>↗</span></span>
         <span class="stat-value">${projects.length}</span>
-        <span class="stat-sub">${state.liveRepos.length ? `${state.liveRepos.length} synced from GitHub` : 'Active repositories'}</span>
+        <span class="stat-sub">${projects.length ? 'GitHub repositories' : 'Connect PAT for private'}</span>
       </div>
       <div class="glass-card interactive stat-tile" data-jump="tasks">
-        <span class="stat-label">Open Work <span>↗</span></span>
+        <span class="stat-label">Open Tasks <span>↗</span></span>
         <span class="stat-value">${openItems.length}</span>
         <span class="stat-sub">${highCount} high · ${openItems.filter((i) => i.kind === 'idea').length} idea${openItems.filter((i) => i.kind === 'idea').length === 1 ? '' : 's'}</span>
       </div>
-      <div class="glass-card interactive stat-tile" data-jump="tasks-rem">
-        <span class="stat-label">Reminders <span>↗</span></span>
+      <div class="glass-card interactive stat-tile" data-jump="tasks-sched">
+        <span class="stat-label">Scheduled <span>↗</span></span>
         <span class="stat-value">${scheduled.length}</span>
         <span class="stat-sub">${overdueCount ? `${overdueCount} overdue` : 'On schedule'}</span>
       </div>
@@ -693,20 +690,22 @@ function renderHomeView(container) {
     <div class="home-grid">
       <section class="home-section">
         <div class="section-head">
-          <h2>Pinned Projects</h2>
+          <h2>GitHub Repositories</h2>
           <div style="display:flex;gap:4px;">
-            <button class="btn btn-ghost btn-xs" id="homeAddProjectBtn">+ Add</button>
             <button class="btn btn-ghost btn-xs" data-jump="projects">All (${projects.length}) →</button>
           </div>
         </div>
         <div class="projects-grid compact">
-          ${displayProjects.map((p) => renderProjectCardHtml(p, true)).join('') || '<div class="empty-state">No projects yet.</div>'}
+          ${
+            displayProjects.map((p) => renderProjectCardHtml(p, true)).join('') ||
+            '<div class="empty-state">No GitHub repositories loaded yet. Connect a PAT in Settings to load private repos.</div>'
+          }
         </div>
       </section>
 
       <section class="home-section">
         <div class="section-head">
-          <h2>Up Next · Work Tasks &amp; Reminders</h2>
+          <h2>Up Next · Tasks</h2>
           <div style="display:flex;gap:4px;">
             <button class="btn btn-ghost btn-xs" id="homePullTapDeckBtn">Pull TapDeck</button>
             <button class="btn btn-ghost btn-xs" data-jump="tasks">All (${openItems.length}) →</button>
@@ -714,10 +713,9 @@ function renderHomeView(container) {
         </div>
         <div class="glass-card panel-section">
           <form class="quick-add-row" id="homeQuickAddForm">
-            <input type="text" class="glass-input" id="homeQuickTitle" placeholder="Quick add work task, reminder, or idea..." required />
+            <input type="text" class="glass-input" id="homeQuickTitle" placeholder="Quick add work task or idea..." required />
             <select class="glass-select" id="homeQuickKind" aria-label="Type">
               <option value="task">Task</option>
-              <option value="reminder">Reminder</option>
               <option value="idea">Idea</option>
             </select>
             <button type="submit" class="btn btn-primary btn-sm">Add</button>
@@ -767,8 +765,8 @@ function renderHomeView(container) {
     el.addEventListener('click', () => {
       const target = el.dataset.jump;
       if (target === 'settings') openSettingsModal();
-      else if (target === 'tasks-rem') {
-        state.taskFilter.tab = 'reminders';
+      else if (target === 'tasks-sched') {
+        state.taskFilter.tab = 'scheduled';
         setView('tasks');
       } else {
         setView(target);
@@ -776,7 +774,6 @@ function renderHomeView(container) {
     });
   });
 
-  container.querySelector('#homeAddProjectBtn')?.addEventListener('click', () => openProjectModal(null));
   container.querySelector('#homePullTapDeckBtn')?.addEventListener('click', () => openTapDeckPullModal());
   container.querySelector('#homeNewChatBtn')?.addEventListener('click', () => openChatEditorModal(null));
 
@@ -878,14 +875,20 @@ function renderProjectsView(container) {
           .join('')}
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <input type="search" id="projectSearchInput" class="glass-input" style="width:200px;" placeholder="Search projects..." value="${escapeHtml(
+        <input type="search" id="projectSearchInput" class="glass-input" style="width:200px;" placeholder="Search repositories..." value="${escapeHtml(
           state.projectFilter.query
         )}" />
-        <button class="btn btn-primary btn-sm" id="addProjectBtn">+ Add Project</button>
       </div>
     </div>
     <div class="projects-grid">
-      ${filtered.map((p) => renderProjectCardHtml(p, false)).join('') || '<div class="empty-state">No projects match your filter.</div>'}
+      ${
+        filtered.map((p) => renderProjectCardHtml(p, false)).join('') ||
+        `<div class="empty-state">${
+          allProjects.length === 0
+            ? 'No GitHub repositories loaded yet. Connect a GitHub PAT in Settings to sync private &amp; public repositories.'
+            : 'No repositories match your filter.'
+        }</div>`
+      }
     </div>
   `;
 
@@ -901,8 +904,6 @@ function renderProjectsView(container) {
     renderProjectsView(container);
   });
 
-  container.querySelector('#addProjectBtn')?.addEventListener('click', () => openProjectModal(null));
-  container.querySelector('#projConnectPatBtn')?.addEventListener('click', () => openSettingsModal('github'));
   bindProjectCardEvents(container);
 }
 
@@ -956,7 +957,7 @@ function upsertProjectEntry(projectObj) {
 }
 
 // ============================================================================
-// View 3: Work Tasks, Reminders & Ideas
+// View 3: Work Tasks & Ideas
 // ============================================================================
 function renderTaskRowHtml(t) {
   const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
@@ -964,8 +965,7 @@ function renderTaskRowHtml(t) {
   const overdue = isOverdue(t);
   const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
   const metaChunks = [];
-  if (t.kind === 'reminder') metaChunks.push('<span class="task-kind-tag reminder">Reminder</span>');
-  else if (t.kind === 'idea') metaChunks.push('<span class="task-kind-tag idea">Idea</span>');
+  if (t.kind === 'idea') metaChunks.push('<span class="task-kind-tag idea">Idea</span>');
   if (t.projectId) metaChunks.push(`<span>${escapeHtml(t.projectId)}</span>`);
   if (dueStr) metaChunks.push(`<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}${overdue ? ' · overdue' : ''}</span>`);
   if (t.status === 'in_progress' && !t.done) metaChunks.push('<span>In progress</span>');
@@ -996,26 +996,58 @@ function renderTaskRowHtml(t) {
   `;
 }
 
+function renderTasksGroupedByTag(items) {
+  if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
+  const groups = new Map();
+  const untagged = [];
+
+  for (const t of items) {
+    const tags = Array.isArray(t.tags) ? t.tags.filter(Boolean) : [];
+    if (!tags.length) {
+      untagged.push(t);
+    } else {
+      for (const tag of tags) {
+        const key = tag.toLowerCase();
+        if (!groups.has(key)) groups.set(key, { label: `#${tag}`, items: [] });
+        groups.get(key).items.push(t);
+      }
+    }
+  }
+
+  const ordered = Array.from(groups.values()).sort((a, b) => a.label.localeCompare(b.label));
+  if (untagged.length) ordered.push({ label: 'Untagged', items: untagged });
+
+  return ordered
+    .map(
+      (g) => `
+      <div class="task-group-block">
+        <div class="task-group-head">
+          <span>${escapeHtml(g.label)}</span>
+          <span class="group-count">${g.items.length}</span>
+        </div>
+        <div class="task-list">
+          ${g.items.map(renderTaskRowHtml).join('')}
+        </div>
+      </div>`
+    )
+    .join('');
+}
+
 function renderTasksView(container) {
   const all = state.tasksDoc.items || [];
   const f = state.taskFilter;
-  const q = f.query.trim().toLowerCase();
 
   const filtered = all.filter((t) => {
     if (state.scopeProjectId && String(t.projectId || '').toLowerCase() !== state.scopeProjectId.toLowerCase()) {
       return false;
     }
     if (f.tab === 'active' && t.done) return false;
-    if (f.tab === 'tasks' && (t.done || t.kind !== 'task')) return false;
-    if (f.tab === 'reminders' && (t.done || (!t.dateKey && t.kind !== 'reminder'))) return false;
+    if (f.tab === 'tasks' && (t.done || t.kind === 'idea')) return false;
     if (f.tab === 'ideas' && (t.done || t.kind !== 'idea')) return false;
+    if (f.tab === 'scheduled' && (t.done || !t.dateKey)) return false;
     if (f.tab === 'overdue' && !isOverdue(t)) return false;
     if (f.tab === 'done' && !t.done) return false;
     if (f.priority !== 'all' && (t.priority || 'none') !== f.priority) return false;
-    if (q) {
-      const hay = `${t.title} ${t.notes || ''} ${t.projectId || ''} ${(t.tags || []).join(' ')}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
     return true;
   });
 
@@ -1023,7 +1055,6 @@ function renderTasksView(container) {
   filtered.sort((a, b) => {
     if (f.sort === 'date') return (a.dateKey || '9999').localeCompare(b.dateKey || '9999');
     if (f.sort === 'updated') return (b.updatedAt || 0) - (a.updatedAt || 0);
-    // Smart: overdue -> priority -> due date -> newest
     if (a.done !== b.done) return a.done ? 1 : -1;
     const oa = isOverdue(a) ? 0 : 1;
     const ob = isOverdue(b) ? 0 : 1;
@@ -1032,12 +1063,17 @@ function renderTasksView(container) {
     return (a.dateKey || '9999').localeCompare(b.dateKey || '9999');
   });
 
-  const projects = getMergedProjects();
+  const projectOptions = getTaskProjectOptions();
+  const projectSearchLower = String(f.projectSearch || '').trim().toLowerCase();
+  const visibleProjectOptions = projectOptions.filter(
+    (p) => !projectSearchLower || p.name.toLowerCase().includes(projectSearchLower)
+  );
+
   const tabs = [
     ['active', 'Active'],
     ['tasks', 'Tasks'],
-    ['reminders', 'Reminders'],
     ['ideas', 'Ideas'],
+    ['scheduled', 'Scheduled'],
     ['overdue', 'Overdue'],
     ['done', 'Done'],
     ['all', 'All'],
@@ -1045,70 +1081,78 @@ function renderTasksView(container) {
 
   container.innerHTML = `
     <div class="toolbar-row">
-      <div class="pill-tabs">
+      <div class="pill-tabs" style="align-items:center;">
         ${tabs
           .map(
             ([id, label]) =>
               `<button class="pill-tab ${f.tab === id ? 'active' : ''}" data-t-tab="${id}">${label}</button>`
           )
           .join('')}
-      </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <button class="btn btn-sm" id="tasksBulkImportBtn">Bulk Import</button>
-        <button class="btn btn-sm" id="tasksPullTapDeckBtn">Pull TapDeck</button>
-        <button class="btn btn-primary btn-sm" id="tasksNewBtn">+ New Item</button>
-      </div>
-    </div>
 
-    <div class="glass-card panel-section">
-      <form class="quick-add-row" id="tasksQuickForm">
-        <input type="text" class="glass-input" id="tasksQuickTitle" placeholder="Add work task, reminder, or idea..." required />
-        <select class="glass-select" id="tasksQuickKind">
-          <option value="task">Task</option>
-          <option value="reminder">Reminder</option>
-          <option value="idea">Idea</option>
-        </select>
-        <select class="glass-select" id="tasksQuickProject">
-          <option value="">No project</option>
-          ${projects
-            .map(
-              (p) =>
-                `<option value="${escapeHtml(p.id)}" ${
-                  state.scopeProjectId === p.id ? 'selected' : ''
-                }>${escapeHtml(p.name)}</option>`
-            )
-            .join('')}
-        </select>
-        <select class="glass-select" id="tasksQuickPrio">
-          <option value="medium">Med prio</option>
-          <option value="high">High prio</option>
-          <option value="low">Low prio</option>
-          <option value="none">No prio</option>
-        </select>
-        <button type="submit" class="btn btn-primary btn-sm">Add</button>
-      </form>
+        <!-- Searchable Project Filter Dropdown -->
+        <div class="filter-dropdown" id="projectFilterDropdown">
+          <button type="button" class="pill-tab ${state.scopeProjectId ? 'active' : ''}" id="projectDropdownBtn">
+            Project: ${escapeHtml(state.scopeProjectId || 'All')} ▾
+          </button>
+          <div class="filter-dropdown-menu ${f.projectMenuOpen ? '' : 'hidden'}" id="projectDropdownMenu">
+            <input type="search" class="glass-input" id="projectDropdownSearch" placeholder="Search projects..." value="${escapeHtml(
+              f.projectSearch || ''
+            )}" />
+            <div class="filter-dropdown-list" id="projectDropdownList">
+              <button type="button" class="filter-dropdown-item ${!state.scopeProjectId ? 'active' : ''}" data-pick-project="">
+                <span>All Projects</span>
+                <span class="muted-chip">${all.filter((t) => !t.done).length}</span>
+              </button>
+              ${
+                visibleProjectOptions
+                  .map(
+                    (p) => `
+                <button type="button" class="filter-dropdown-item ${
+                  state.scopeProjectId.toLowerCase() === p.id.toLowerCase() ? 'active' : ''
+                }" data-pick-project="${escapeHtml(p.id)}">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
+                  <span class="muted-chip">${getOpenTaskCountForProject(p.id)}</span>
+                </button>`
+                  )
+                  .join('') || '<div style="padding:8px;font-size:12px;color:var(--text-muted);text-align:center;">No matching projects</div>'
+              }
+            </div>
+          </div>
+        </div>
 
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-bottom:8px;border-bottom:1px solid var(--border-hairline);">
-        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:170px;" placeholder="Filter tasks..." value="${escapeHtml(
-          f.query
-        )}" />
-        <select class="glass-select" id="taskPrioFilter" style="width:auto;">
+        <!-- Group by Tag Button -->
+        <button type="button" class="pill-tab ${f.groupBy === 'tag' ? 'active' : ''}" id="groupByTagBtn">
+          ${f.groupBy === 'tag' ? 'Grouped: Tag ✓' : 'Group by: Tag'}
+        </button>
+      </div>
+
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+        <select class="glass-select" id="taskPrioFilter" style="width:auto;padding:5px 9px;font-size:12px;min-height:30px;">
           <option value="all" ${f.priority === 'all' ? 'selected' : ''}>All priorities</option>
           <option value="high" ${f.priority === 'high' ? 'selected' : ''}>High</option>
           <option value="medium" ${f.priority === 'medium' ? 'selected' : ''}>Medium</option>
           <option value="low" ${f.priority === 'low' ? 'selected' : ''}>Low</option>
         </select>
-        <select class="glass-select" id="taskSortSelect" style="width:auto;">
+        <select class="glass-select" id="taskSortSelect" style="width:auto;padding:5px 9px;font-size:12px;min-height:30px;">
           <option value="smart" ${f.sort === 'smart' ? 'selected' : ''}>Sort: Smart</option>
           <option value="date" ${f.sort === 'date' ? 'selected' : ''}>Sort: Due Date</option>
           <option value="updated" ${f.sort === 'updated' ? 'selected' : ''}>Sort: Updated</option>
         </select>
-        <button class="btn btn-ghost btn-xs" id="exportTasksJsonBtn" title="Download tasks.json">Export</button>
+        <button class="btn btn-sm" id="tasksBulkImportBtn">Bulk Import</button>
+        <button class="btn btn-sm" id="tasksPullTapDeckBtn">Pull TapDeck</button>
+        <button class="btn btn-ghost btn-sm" id="exportTasksJsonBtn" title="Download tasks.json">Export</button>
+        <button class="btn btn-primary btn-sm" id="tasksNewBtn">+ New Task</button>
       </div>
+    </div>
 
-      <div class="task-list">
-        ${filtered.map(renderTaskRowHtml).join('') || '<div class="empty-state">No work tasks match these filters.</div>'}
-      </div>
+    <div class="glass-card panel-section">
+      ${
+        f.groupBy === 'tag'
+          ? renderTasksGroupedByTag(filtered)
+          : `<div class="task-list">${
+              filtered.map(renderTaskRowHtml).join('') || '<div class="empty-state">No tasks match these filters.</div>'
+            }</div>`
+      }
     </div>
   `;
 
@@ -1119,10 +1163,66 @@ function renderTasksView(container) {
     });
   });
 
-  container.querySelector('#taskSearchInput')?.addEventListener('input', (e) => {
-    state.taskFilter.query = e.target.value;
+  // Project searchable dropdown bindings
+  const dropdownBtn = container.querySelector('#projectDropdownBtn');
+  const dropdownMenu = container.querySelector('#projectDropdownMenu');
+  const dropdownSearch = container.querySelector('#projectDropdownSearch');
+
+  dropdownBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.taskFilter.projectMenuOpen = !state.taskFilter.projectMenuOpen;
+    dropdownMenu.classList.toggle('hidden', !state.taskFilter.projectMenuOpen);
+    if (state.taskFilter.projectMenuOpen) {
+      setTimeout(() => dropdownSearch?.focus(), 10);
+    }
+  });
+
+  dropdownMenu?.addEventListener('click', (e) => e.stopPropagation());
+
+  dropdownSearch?.addEventListener('input', (e) => {
+    state.taskFilter.projectSearch = e.target.value;
+    const listEl = container.querySelector('#projectDropdownList');
+    const q = e.target.value.trim().toLowerCase();
+    const hits = projectOptions.filter((p) => !q || p.name.toLowerCase().includes(q));
+    listEl.innerHTML = `
+      <button type="button" class="filter-dropdown-item ${!state.scopeProjectId ? 'active' : ''}" data-pick-project="">
+        <span>All Projects</span>
+        <span class="muted-chip">${all.filter((t) => !t.done).length}</span>
+      </button>
+      ${
+        hits
+          .map(
+            (p) => `
+        <button type="button" class="filter-dropdown-item ${
+          state.scopeProjectId.toLowerCase() === p.id.toLowerCase() ? 'active' : ''
+        }" data-pick-project="${escapeHtml(p.id)}">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.name)}</span>
+          <span class="muted-chip">${getOpenTaskCountForProject(p.id)}</span>
+        </button>`
+          )
+          .join('') || '<div style="padding:8px;font-size:12px;color:var(--text-muted);text-align:center;">No matching projects</div>'
+      }
+    `;
+    bindProjectPickers();
+  });
+
+  function bindProjectPickers() {
+    container.querySelectorAll('[data-pick-project]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.scopeProjectId = btn.dataset.pickProject;
+        state.taskFilter.projectMenuOpen = false;
+        state.taskFilter.projectSearch = '';
+        renderAll();
+      });
+    });
+  }
+  bindProjectPickers();
+
+  container.querySelector('#groupByTagBtn')?.addEventListener('click', () => {
+    state.taskFilter.groupBy = state.taskFilter.groupBy === 'tag' ? 'none' : 'tag';
     renderTasksView(container);
   });
+
   container.querySelector('#taskPrioFilter')?.addEventListener('change', (e) => {
     state.taskFilter.priority = e.target.value;
     renderTasksView(container);
@@ -1138,20 +1238,6 @@ function renderTasksView(container) {
   container.querySelector('#exportTasksJsonBtn')?.addEventListener('click', () => {
     downloadJson('tasks.json', state.tasksDoc);
     toast('Downloaded tasks.json');
-  });
-
-  container.querySelector('#tasksQuickForm')?.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const titleEl = container.querySelector('#tasksQuickTitle');
-    const title = titleEl.value.trim();
-    if (!title) return;
-    await createQuickTask({
-      title,
-      kind: container.querySelector('#tasksQuickKind').value,
-      projectId: container.querySelector('#tasksQuickProject').value,
-      priority: container.querySelector('#tasksQuickPrio').value,
-    });
-    titleEl.value = '';
   });
 
   bindTaskRowEvents(container);
@@ -1206,7 +1292,7 @@ async function createQuickTask({ title, kind = 'task', projectId = '', priority 
     tags,
     status: kind === 'idea' ? 'idea' : 'todo',
     priority,
-    dateKey: dateKey || (kind === 'reminder' ? todayKey() : null),
+    dateKey: dateKey || null,
     dueHour: dueHour !== '' && dueHour !== null && dueHour !== undefined ? Number(dueHour) : null,
     done: false,
     onHold: false,
@@ -1544,7 +1630,7 @@ function openTaskModal(existing) {
     dueHour: null,
     url: '',
   };
-  const projects = getMergedProjects();
+  const projects = getTaskProjectOptions();
   const timeVal =
     t.dueHour !== null && t.dueHour !== undefined && t.dueHour !== ''
       ? `${String(Math.floor(Number(t.dueHour))).padStart(2, '0')}:${String(
@@ -1554,7 +1640,7 @@ function openTaskModal(existing) {
 
   const card = openModal(`
     <div class="modal-header">
-      <h3>${isEdit ? 'Edit Work Item' : 'New Work Task / Reminder / Idea'}</h3>
+      <h3>${isEdit ? 'Edit Task' : 'New Task / Idea'}</h3>
       <button class="icon-btn" data-close-modal>✕</button>
     </div>
     <form id="taskModalForm" class="form-grid">
@@ -1565,8 +1651,7 @@ function openTaskModal(existing) {
       <div class="form-field">
         <label>Type</label>
         <select class="glass-select" name="kind">
-          <option value="task" ${t.kind === 'task' ? 'selected' : ''}>Task</option>
-          <option value="reminder" ${t.kind === 'reminder' ? 'selected' : ''}>Reminder</option>
+          <option value="task" ${t.kind !== 'idea' ? 'selected' : ''}>Task</option>
           <option value="idea" ${t.kind === 'idea' ? 'selected' : ''}>Idea</option>
         </select>
       </div>
@@ -1689,7 +1774,7 @@ function openTaskModal(existing) {
 }
 
 function openBulkImportModal() {
-  const projects = getMergedProjects();
+  const projects = getTaskProjectOptions();
   const card = openModal(`
     <div class="modal-header">
       <h3>Bulk Import Work Backlog</h3>
@@ -1708,7 +1793,6 @@ function openBulkImportModal() {
         <label>Default Type</label>
         <select class="glass-select" name="kind">
           <option value="task">Task</option>
-          <option value="reminder">Reminder</option>
           <option value="idea">Idea</option>
         </select>
       </div>
@@ -2067,7 +2151,6 @@ function renderTapDeckPullSelector(card, snap, selectedSpaceId, includeAllInbox)
         <select class="glass-select" id="tdImportMode">
           <option value="task">Work Task (data/tasks.json)</option>
           <option value="idea">Work Idea (data/tasks.json)</option>
-          <option value="reminder">Work Reminder (data/tasks.json)</option>
           <option value="chat">Markdown Note / Chat (data/chats/)</option>
         </select>
       </div>
@@ -2096,7 +2179,7 @@ function renderTapDeckPullSelector(card, snap, selectedSpaceId, includeAllInbox)
         </label>`
           )
           .join('') ||
-        '<div class="empty-state">No notes or reminders in this TapDeck Space yet. Create a note in your TapDeck "Project Dashboard" Space and tap Refresh!</div>'
+        '<div class="empty-state">No notes or items in this TapDeck Space yet. Create a note in your TapDeck "Project Dashboard" Space and tap Refresh!</div>'
       }
     </div>
 
@@ -2189,7 +2272,7 @@ async function openPushToTapDeckModal(item) {
         <div class="form-field full">
           <label>Send to TapDeck Cloud Sync As</label>
           <select class="glass-select" id="pushTdKind">
-            <option value="reminder">TapDeck Reminder (syncs to phone Plan tab)</option>
+            <option value="reminder">TapDeck Task (syncs to phone Plan tab)</option>
             <option value="note">TapDeck Note (syncs to Brain / Space)</option>
           </select>
         </div>
@@ -2516,9 +2599,9 @@ function openCommandPalette() {
   const actions = [
     { label: 'Go to Home', kind: 'Nav', run: () => setView('home') },
     { label: 'Go to Projects', kind: 'Nav', run: () => setView('projects') },
-    { label: 'Go to Tasks & Reminders', kind: 'Nav', run: () => setView('tasks') },
+    { label: 'Go to Tasks', kind: 'Nav', run: () => setView('tasks') },
     { label: 'Go to Code Conversations', kind: 'Nav', run: () => setView('chats') },
-    { label: 'New Work Task / Reminder / Idea', kind: 'Action', run: () => openTaskModal(null) },
+    { label: 'New Task / Idea', kind: 'Action', run: () => openTaskModal(null) },
     { label: 'New Code Conversation / Plan', kind: 'Action', run: () => openChatEditorModal(null) },
     { label: 'Pull Notes from TapDeck Space', kind: 'TapDeck', run: () => openTapDeckPullModal() },
     { label: 'Bulk Import Work Backlog', kind: 'Action', run: () => openBulkImportModal() },
@@ -2639,10 +2722,10 @@ function handleUrlParams() {
     openTaskModal({
       title: addTask,
       projectId: project || '',
-      kind: ['task', 'reminder', 'idea'].includes(kind) ? kind : 'task',
+      kind: kind === 'idea' ? 'idea' : 'task',
       priority: 'medium',
       status: kind === 'idea' ? 'idea' : 'todo',
-      dateKey: kind === 'reminder' ? todayKey() : '',
+      dateKey: '',
     });
   } else if (importTapDeck === '1' || importTapDeck === 'true') {
     openTapDeckPullModal();
@@ -2710,6 +2793,13 @@ function wireGlobalEvents() {
     if (e.target.id === 'modalOverlay') closeModal();
   });
 
+  window.addEventListener('click', () => {
+    if (state.taskFilter.projectMenuOpen) {
+      state.taskFilter.projectMenuOpen = false;
+      document.getElementById('projectDropdownMenu')?.classList.add('hidden');
+    }
+  });
+
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -2717,6 +2807,10 @@ function wireGlobalEvents() {
     } else if (e.key === 'Escape') {
       closeModal();
       closeMobileSidebar();
+      if (state.taskFilter.projectMenuOpen) {
+        state.taskFilter.projectMenuOpen = false;
+        document.getElementById('projectDropdownMenu')?.classList.add('hidden');
+      }
       if (window.innerWidth < 1280 && state.ui.rightPanelOpen) {
         saveUiPrefs({ rightPanelOpen: false });
         applyThemeAndShell();
