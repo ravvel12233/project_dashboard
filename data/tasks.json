@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": 1798304678505,
+  "updatedAt": 1798312679110,
   "items": [
     {
       "id": "rem_20261226_06",
@@ -72,7 +72,7 @@
         "tapdeck",
         "supabase-bridge"
       ],
-      "status": "todo",
+      "status": "in_progress",
       "priority": "medium",
       "dateKey": "2026-12-27",
       "dueHour": 18,
@@ -80,7 +80,7 @@
       "onHold": false,
       "url": "",
       "createdAt": 1766760000000,
-      "updatedAt": 1766760000000
+      "updatedAt": 1798312679103
     },
     {
       "id": "rem_20261226_04",
