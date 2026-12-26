@@ -916,6 +916,49 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 .folder-card:hover .folder-card-open { color: var(--accent); }
 
+/* Auto-Calculated Project State Pills & Progress Bars */
+.state-open { color: var(--accent); border-color: var(--accent-border); background: var(--accent-bg); }
+.state-in_progress { color: var(--violet); border-color: rgba(167, 139, 250, 0.35); background: rgba(167, 139, 250, 0.13); }
+.state-ideas { color: var(--amber); border-color: rgba(251, 191, 36, 0.34); background: rgba(251, 191, 36, 0.11); }
+.state-closed { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.12); }
+
+.proj-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 96px;
+}
+.proj-progress-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  min-width: 54px;
+}
+[data-theme="light"] .proj-progress-track { background: rgba(15, 23, 42, 0.1); }
+.proj-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--green));
+  transition: width 180ms ease;
+}
+.proj-progress-pct {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.folder-table-row { cursor: pointer; }
+.folder-table-row:hover td { background: rgba(255, 255, 255, 0.045); }
+.folder-row-metrics {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 /* Task Cards Layout */
 .task-cards-grid {
   display: grid;

@@ -1240,68 +1240,250 @@ function getProjectColorDot(projectName) {
   return LANG_COLORS[proj?.language] || '#38bdf8';
 }
 
+/**
+ * Automatically derives project-level properties from ALL tasks belonging to that project:
+ * - state: 'closed' (all tasks done) | 'in_progress' | 'open' | 'ideas'
+ * - progress % (doneCount / totalCount)
+ * - open / done / high / overdue / idea counts, earliest next due date, top tags
+ */
+function computeProjectFolderStats(projectLabel, visibleItems) {
+  const key = String(projectLabel || 'Unassigned').toLowerCase();
+  const allForProject = (state.tasksDoc.items || []).filter(
+    (t) => String(t.projectId || 'Unassigned').toLowerCase() === key
+  );
+  const totalCount = allForProject.length;
+  const doneCount = allForProject.filter((t) => t.done).length;
+  const openTasks = allForProject.filter((t) => !t.done);
+  const openCount = openTasks.length;
+  const inProgressCount = openTasks.filter((t) => t.status === 'in_progress').length;
+  const ideaCount = openTasks.filter((t) => t.kind === 'idea').length;
+  const highCount = openTasks.filter((t) => t.priority === 'high').length;
+  const overdueCount = openTasks.filter(isOverdue).length;
+  const completionPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+
+  let stateKey = 'open';
+  let stateLabel = 'Open';
+  if (totalCount > 0 && openCount === 0) {
+    stateKey = 'closed';
+    stateLabel = 'Closed';
+  } else if (inProgressCount > 0) {
+    stateKey = 'in_progress';
+    stateLabel = 'In Progress';
+  } else if (openCount > 0 && openCount === ideaCount) {
+    stateKey = 'ideas';
+    stateLabel = 'Ideas';
+  }
+
+  const datedOpen = openTasks.filter((t) => t.dateKey).sort((a, b) => (a.dateKey || '').localeCompare(b.dateKey || ''));
+  const nextDueItem = datedOpen[0] || null;
+  const nextDue = nextDueItem ? formatDue(nextDueItem) : '';
+  const nextDueOverdue = nextDueItem ? isOverdue(nextDueItem) : false;
+
+  const tagCounts = new Map();
+  for (const t of allForProject) {
+    for (const tg of t.tags || []) {
+      const clean = String(tg).trim();
+      if (!clean) continue;
+      tagCounts.set(clean, (tagCounts.get(clean) || 0) + 1);
+    }
+  }
+  const topTags = Array.from(tagCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 3)
+    .map(([tg]) => tg);
+
+  return {
+    label: projectLabel,
+    color: getProjectColorDot(projectLabel),
+    visibleCount: visibleItems.length,
+    totalCount,
+    openCount,
+    doneCount,
+    inProgressCount,
+    ideaCount,
+    highCount,
+    overdueCount,
+    completionPct,
+    stateKey,
+    stateLabel,
+    nextDue,
+    nextDueOverdue,
+    topTags,
+  };
+}
+
+function renderFolderCardHtml(s, showBoardHint = false) {
+  return `
+    <button type="button" class="folder-card" data-open-folder="${escapeHtml(s.label)}">
+      <div class="folder-card-head">
+        <span class="folder-card-name">
+          <span class="lang-dot" style="background:${s.color}"></span>
+          <span>${escapeHtml(s.label)}</span>
+        </span>
+        <span class="badge state-${s.stateKey}">${escapeHtml(s.stateLabel)}</span>
+      </div>
+
+      <div class="proj-progress-wrap">
+        <div class="proj-progress-track">
+          <div class="proj-progress-fill" style="width:${s.completionPct}%"></div>
+        </div>
+        <span class="proj-progress-pct">${s.doneCount}/${s.totalCount} · ${s.completionPct}%</span>
+      </div>
+
+      <div class="folder-card-stats">
+        <span class="badge">${s.openCount} open</span>
+        ${s.highCount ? `<span class="badge prio-high">${s.highCount} high</span>` : ''}
+        ${s.overdueCount ? `<span class="badge prio-high">${s.overdueCount} overdue</span>` : ''}
+        ${s.ideaCount ? `<span class="badge kind-idea">${s.ideaCount} idea${s.ideaCount === 1 ? '' : 's'}</span>` : ''}
+        ${s.nextDue ? `<span class="task-due ${s.nextDueOverdue ? 'overdue' : ''}" style="align-self:center;">📅 ${escapeHtml(s.nextDue)}</span>` : ''}
+      </div>
+
+      ${
+        s.topTags.length
+          ? `<div class="folder-card-stats">${s.topTags.map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}</div>`
+          : ''
+      }
+
+      <div class="folder-card-foot">
+        <span>${showBoardHint ? 'Open project board' : `${s.visibleCount} matching`}</span>
+        <span class="folder-card-open">Enter →</span>
+      </div>
+    </button>
+  `;
+}
+
 function renderProjectFoldersOuterHtml(items, layout) {
   const groups = buildTaskGroups(items, 'project');
   if (!groups.length) return '<div class="empty-state">No projects match these filters.</div>';
 
-  const useCards = layout === 'cards' || layout === 'board';
+  const statsList = groups.map((g) => computeProjectFolderStats(g.label, g.items));
 
-  if (useCards) {
+  // 1. CARDS LAYOUT: Rich frosted-glass project cards grid
+  if (layout === 'cards') {
+    return `<div class="folder-cards-grid">${statsList.map((s) => renderFolderCardHtml(s, false)).join('')}</div>`;
+  }
+
+  // 2. BOARD (KANBAN) LAYOUT: Collapsible Kanban columns grouped by auto-calculated project state
+  if (layout === 'board') {
+    const collapsed = state.taskFilter.collapsedGroups;
+    const cols = [
+      { key: 'fstate:in_progress', label: 'In Progress', stateKey: 'in_progress' },
+      { key: 'fstate:open', label: 'Open', stateKey: 'open' },
+      { key: 'fstate:ideas', label: 'Ideas', stateKey: 'ideas' },
+      { key: 'fstate:closed', label: 'Closed', stateKey: 'closed' },
+    ];
+    const populated = cols
+      .map((c) => ({ ...c, projects: statsList.filter((s) => s.stateKey === c.stateKey) }))
+      .filter((c) => c.projects.length > 0 || c.stateKey === 'open' || c.stateKey === 'closed');
+
     return `
-      <div class="folder-cards-grid">
-        ${groups
-          .map((g) => {
-            const color = getProjectColorDot(g.label);
-            const openCount = g.items.filter((t) => !t.done).length;
-            const highCount = g.items.filter((t) => !t.done && t.priority === 'high').length;
-            const ideaCount = g.items.filter((t) => !t.done && t.kind === 'idea').length;
-            const overdueCount = g.items.filter(isOverdue).length;
+      <div class="task-board">
+        ${populated
+          .map((c) => {
+            const isCollapsed = collapsed.has(c.key);
             return `
-            <button type="button" class="folder-card" data-open-folder="${escapeHtml(g.label)}">
-              <div class="folder-card-head">
-                <span class="folder-card-name">
-                  <span class="lang-dot" style="background:${color}"></span>
-                  <span>${escapeHtml(g.label)}</span>
+            <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}">
+              <button type="button" class="task-group-head" data-toggle-group="${escapeHtml(c.key)}" aria-expanded="${!isCollapsed}">
+                <span class="task-group-head-left">
+                  <span class="group-chevron">▾</span>
+                  <span>${escapeHtml(c.label)}</span>
                 </span>
-                <span class="muted-chip">${g.items.length}</span>
-              </div>
-              <div class="folder-card-stats">
-                <span class="badge">${openCount} open</span>
-                ${highCount ? `<span class="badge prio-high">${highCount} high</span>` : ''}
-                ${overdueCount ? `<span class="badge prio-high">${overdueCount} overdue</span>` : ''}
-                ${ideaCount ? `<span class="badge kind-idea">${ideaCount} idea${ideaCount === 1 ? '' : 's'}</span>` : ''}
-              </div>
-              <div class="folder-card-foot">
-                <span>${layout === 'board' ? 'Open project board' : 'Open project tasks'}</span>
-                <span class="folder-card-open">Enter →</span>
-              </div>
-            </button>`;
+                <span class="group-count">${c.projects.length}</span>
+              </button>
+              ${
+                isCollapsed
+                  ? ''
+                  : `<div class="board-col-cards">${
+                      c.projects.map((s) => renderFolderCardHtml(s, true)).join('') ||
+                      '<div class="empty-state" style="padding:14px;">No projects</div>'
+                    }</div>`
+              }
+            </section>`;
           })
           .join('')}
       </div>
     `;
   }
 
-  // List / Table outer level: clean clickable project rows
+  // 3. TABLE LAYOUT: Structured multi-column project properties summary table
+  if (layout === 'table') {
+    return `
+      <div class="task-table-wrap">
+        <table class="task-table">
+          <thead>
+            <tr>
+              <th>Project</th>
+              <th>State</th>
+              <th>Progress</th>
+              <th>Open</th>
+              <th>Done</th>
+              <th>High</th>
+              <th>Next Due</th>
+              <th>Top Tags</th>
+              <th style="text-align:right;"></th>
+            </tr>
+          </thead>
+          <tbody>
+            ${statsList
+              .map(
+                (s) => `
+              <tr class="folder-table-row" data-open-folder="${escapeHtml(s.label)}">
+                <td>
+                  <span style="display:inline-flex;align-items:center;gap:8px;font-weight:620;color:var(--text-primary);">
+                    <span class="lang-dot" style="background:${s.color}"></span>
+                    <span>${escapeHtml(s.label)}</span>
+                  </span>
+                </td>
+                <td><span class="badge state-${s.stateKey}">${escapeHtml(s.stateLabel)}</span></td>
+                <td>
+                  <div class="proj-progress-wrap" style="min-width:120px;">
+                    <div class="proj-progress-track"><div class="proj-progress-fill" style="width:${s.completionPct}%"></div></div>
+                    <span class="proj-progress-pct">${s.completionPct}%</span>
+                  </div>
+                </td>
+                <td style="font-family:var(--font-mono);">${s.openCount}</td>
+                <td style="font-family:var(--font-mono);color:var(--text-secondary);">${s.doneCount}</td>
+                <td>${s.highCount ? `<span class="badge prio-high">${s.highCount}</span>` : '<span style="color:var(--text-muted);">0</span>'}</td>
+                <td>${s.nextDue ? `<span class="task-due ${s.nextDueOverdue ? 'overdue' : ''}">${escapeHtml(s.nextDue)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
+                <td>${s.topTags.length ? s.topTags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
+                <td style="text-align:right;color:var(--accent);font-weight:600;white-space:nowrap;">Enter →</td>
+              </tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  // 4. LIST LAYOUT: Compact single-row clickable project lines with inline state + progress
   return `
     <div class="folder-rows-list">
-      ${groups
-        .map((g) => {
-          const color = getProjectColorDot(g.label);
-          const openCount = g.items.filter((t) => !t.done).length;
-          const highCount = g.items.filter((t) => !t.done && t.priority === 'high').length;
-          const subParts = [`${openCount} open`, highCount ? `${highCount} high priority` : ''].filter(Boolean);
+      ${statsList
+        .map((s) => {
+          const subParts = [
+            `${s.openCount} open`,
+            `${s.doneCount} done`,
+            s.highCount ? `${s.highCount} high` : '',
+            s.nextDue ? `next ${s.nextDue}` : '',
+          ].filter(Boolean);
           return `
-          <button type="button" class="folder-row" data-open-folder="${escapeHtml(g.label)}">
+          <button type="button" class="folder-row" data-open-folder="${escapeHtml(s.label)}">
             <div class="folder-row-left">
-              <span class="lang-dot" style="background:${color}"></span>
+              <span class="lang-dot" style="background:${s.color}"></span>
               <div>
-                <div class="folder-row-title">${escapeHtml(g.label)}</div>
+                <div class="folder-row-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span>${escapeHtml(s.label)}</span>
+                  <span class="badge state-${s.stateKey}">${escapeHtml(s.stateLabel)}</span>
+                </div>
                 <div class="folder-row-sub">${escapeHtml(subParts.join(' · '))}</div>
               </div>
             </div>
             <div class="folder-row-right">
-              <span class="muted-chip">${g.items.length}</span>
+              <div class="proj-progress-wrap" style="min-width:92px;">
+                <div class="proj-progress-track"><div class="proj-progress-fill" style="width:${s.completionPct}%"></div></div>
+                <span class="proj-progress-pct">${s.completionPct}%</span>
+              </div>
               <span>→</span>
             </div>
           </button>`;
@@ -1321,7 +1503,7 @@ function renderTasksListMarkup(filtered) {
       const folderItems = filtered.filter(
         (t) => (t.projectId || 'Unassigned').toLowerCase() === activeFolderProject.toLowerCase()
       );
-      const color = getProjectColorDot(activeFolderProject);
+      const pStats = computeProjectFolderStats(activeFolderProject, folderItems);
       const innerHtml =
         layout === 'board'
           ? renderTaskBoardHtml(folderItems, 'none')
@@ -1332,10 +1514,14 @@ function renderTasksListMarkup(filtered) {
             <button type="button" class="btn btn-ghost btn-xs" id="backToFoldersBtn">← All Projects</button>
             <span class="folder-crumb-sep">/</span>
             <span class="folder-crumb-name">
-              <span class="lang-dot" style="background:${color}"></span>
+              <span class="lang-dot" style="background:${pStats.color}"></span>
               <span>${escapeHtml(activeFolderProject)}</span>
             </span>
-            <span class="muted-chip">${folderItems.length}</span>
+            <span class="badge state-${pStats.stateKey}">${escapeHtml(pStats.stateLabel)}</span>
+          </div>
+          <div class="proj-progress-wrap" style="min-width:120px;">
+            <div class="proj-progress-track"><div class="proj-progress-fill" style="width:${pStats.completionPct}%"></div></div>
+            <span class="proj-progress-pct">${pStats.doneCount}/${pStats.totalCount} · ${pStats.completionPct}%</span>
           </div>
         </div>
         ${innerHtml}
