@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": 1798314374470,
+  "updatedAt": 1798314379024,
   "items": [
     {
       "id": "rem_20261226_06",
@@ -12,15 +12,15 @@
         "code-chats",
         "review"
       ],
-      "status": "done",
+      "status": "todo",
       "priority": "medium",
       "dateKey": null,
       "dueHour": null,
-      "done": true,
+      "done": false,
       "onHold": false,
       "url": "",
       "createdAt": 1766764800000,
-      "updatedAt": 1798314367251
+      "updatedAt": 1798314379022
     },
     {
       "id": "rem_20261226_01",
@@ -52,15 +52,15 @@
         "backlog",
         "setup"
       ],
-      "status": "done",
+      "status": "todo",
       "priority": "medium",
       "dateKey": "2026-12-27",
       "dueHour": null,
-      "done": true,
+      "done": false,
       "onHold": false,
       "url": "",
       "createdAt": 1766760000000,
-      "updatedAt": 1798304678499
+      "updatedAt": 1798314375006
     },
     {
       "id": "rem_20261226_03",
