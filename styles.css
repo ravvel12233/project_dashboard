@@ -1835,7 +1835,30 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 .board-col[data-col-status="hold"] { border-top-color: var(--amber); }
 .board-col[data-col-status="closed"] { border-top-color: var(--slate-closed); }
 .board-col.is-collapsed { min-width: 185px; }
-.board-col-cards { display: flex; flex-direction: column; gap: 8px; }
+.board-col-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 54px;
+}
+.board-col.is-drag-over {
+  border-color: var(--accent-border);
+  background: rgba(56, 189, 248, 0.06);
+  box-shadow: 0 0 0 1px var(--accent-border) inset;
+}
+.task-card[draggable="true"],
+.folder-card[draggable="true"] {
+  cursor: grab;
+}
+.task-card[draggable="true"]:active,
+.folder-card[draggable="true"]:active {
+  cursor: grabbing;
+}
+.task-card.is-dragging,
+.folder-card.is-dragging {
+  opacity: 0.42;
+  border-color: var(--accent-border);
+}
 
 /* ============================================================================
  * Filter Bar & Pill Tabs

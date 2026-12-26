@@ -2124,43 +2124,47 @@ function renderTaskRowHtml(t) {
   `;
 }
 
-function renderTaskCardHtml(t) {
+function renderTaskCardHtml(t, dragSourceGroup = '') {
   const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
   const dueStr = formatDue(t);
   const overdue = isOverdue(t);
   const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
   const stKey = getTaskStatusKey(t);
   const pMeta = t.projectId ? getProjectStatusMeta(t.projectId) : null;
+  const isBoardCard = Boolean(dragSourceGroup);
 
   return `
-    <article class="task-card ${t.done ? 'is-done' : ''}" data-task-id="${escapeHtml(t.id)}">
+    <article class="task-card ${t.done ? 'is-done' : ''}" data-task-id="${escapeHtml(t.id)}"${isBoardCard ? ` draggable="true" data-drag-kind="task" data-drag-id="${escapeHtml(t.id)}" data-drag-from="${escapeHtml(dragSourceGroup)}"` : ''}>
       <div class="task-card-top">
-        <button class="task-check ${t.done ? 'checked' : ''}" data-toggle-task="${escapeHtml(t.id)}" aria-label="Toggle done">
+        <button type="button" class="task-check ${t.done ? 'checked' : ''}" data-toggle-task="${escapeHtml(t.id)}" aria-label="Toggle done">
           ${t.done ? '✓' : ''}
         </button>
         <div class="task-body" data-edit-task="${escapeHtml(t.id)}">
           <div class="task-title"${rtl}>${escapeHtml(t.title)}</div>
         </div>
-        <span class="prio-dot ${prioClass}" style="margin-top:6px;" title="Priority: ${escapeHtml(t.priority || 'none')}"></span>
+        <span class="prio-dot ${prioClass}" style="margin-top:6px;" title="Priority: ${escapeHtml(t.priority || 'none')}" aria-hidden="true"></span>
       </div>
       ${t.notes ? `<p class="task-card-notes">${escapeHtml(t.notes)}</p>` : ''}
       <div class="task-meta">
         ${t.kind === 'idea' ? '<span class="task-kind-tag idea">Idea</span>' : ''}
         ${
           t.projectId
-            ? `<span class="badge"><span class="lang-dot" style="background:${pMeta.color};width:6px;height:6px;"></span>${escapeHtml(t.projectId)}</span>`
+            ? `<span class="badge"><span class="lang-dot" style="background:${pMeta.color};width:6px;height:6px;" aria-hidden="true"></span>${escapeHtml(t.projectId)}</span>`
             : ''
         }
         ${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}</span>` : ''}
         ${(t.tags || []).map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}
       </div>
       <div class="task-card-foot">
-        <span style="font-size:11px;color:var(--text-muted);">${escapeHtml(getTaskStatusLabel(stKey))}</span>
+        <button type="button" class="badge badge-clickable state-${stKey === 'idea' ? 'ideas' : stKey}" data-inline-cell="status" data-task-id="${escapeHtml(t.id)}" aria-haspopup="menu" aria-expanded="false" title="Move status">
+          <span>${escapeHtml(getTaskStatusLabel(stKey))}</span>
+          <span class="badge-caret" aria-hidden="true">▾</span>
+        </button>
         <div class="task-row-actions" style="opacity:1;">
-          <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck" aria-label="Push to TapDeck">↗</button>
-          <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit" aria-label="Edit">✎</button>
-          <button class="icon-btn btn-xs danger-icon" data-delete-task="${escapeHtml(t.id)}" title="Delete" aria-label="Delete">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+          <button type="button" class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck" aria-label="Push to TapDeck">↗</button>
+          <button type="button" class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit" aria-label="Edit task">✎</button>
+          <button type="button" class="icon-btn btn-xs danger-icon" data-delete-task="${escapeHtml(t.id)}" title="Delete" aria-label="Delete task">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <polyline points="3 6 5 6 21 6"></polyline>
               <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
               <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
@@ -2319,7 +2323,7 @@ function buildTaskGroups(items, groupBy) {
 function renderItemsInLayout(items, layout, groupKey = 'all') {
   if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
   if (layout === 'cards') {
-    return `<div class="task-cards-grid">${items.map(renderTaskCardHtml).join('')}</div>`;
+    return `<div class="task-cards-grid">${items.map((t) => renderTaskCardHtml(t, '')).join('')}</div>`;
   }
   if (layout === 'table') {
     return renderTaskTableHtml(items, groupKey);
@@ -2338,12 +2342,21 @@ function renderTaskBoardHtml(items, groupBy) {
         .map((g) => {
           const isCollapsed = collapsed.has(g.key);
           const colStatus = g.key.startsWith('st:') ? g.key.slice(3) : g.statusMeta ? g.statusMeta.key : '';
+          let dropKind = 'task-status';
+          let dropValue = g.key.startsWith('st:') ? g.key.slice(3) : '';
+          if (groupBy === 'project') {
+            dropKind = 'task-project';
+            dropValue = g.label === 'Unassigned' ? '' : g.label;
+          } else if (groupBy === 'tag') {
+            dropKind = 'task-tag';
+            dropValue = g.key === 'tag:__untagged' ? '' : g.label.replace(/^#+/, '');
+          }
           return `
-          <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}"${colStatus ? ` data-col-status="${escapeHtml(colStatus)}"` : ''}>
+          <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}" data-drop-kind="${escapeHtml(dropKind)}" data-drop-value="${escapeHtml(dropValue)}"${colStatus ? ` data-col-status="${escapeHtml(colStatus)}"` : ''}>
             <button type="button" class="task-group-head" data-toggle-group="${escapeHtml(g.key)}" aria-expanded="${!isCollapsed}">
               <span class="task-group-head-left">
-                <span class="group-chevron">▾</span>
-                ${g.statusMeta ? `<span class="lang-dot" style="background:${g.statusMeta.color}" title="Status: ${escapeHtml(g.statusMeta.label)}"></span>` : ''}
+                <span class="group-chevron" aria-hidden="true">▾</span>
+                ${g.statusMeta ? `<span class="lang-dot" style="background:${g.statusMeta.color}" title="Status: ${escapeHtml(g.statusMeta.label)}" aria-hidden="true"></span>` : ''}
                 <span>${escapeHtml(g.label)}</span>
               </span>
               <span class="group-count">${g.items.length}</span>
@@ -2352,7 +2365,8 @@ function renderTaskBoardHtml(items, groupBy) {
               isCollapsed
                 ? ''
                 : `<div class="board-col-cards">${
-                    g.items.map(renderTaskCardHtml).join('') || '<div class="empty-state" style="padding:14px;">Empty</div>'
+                    g.items.map((t) => renderTaskCardHtml(t, `${dropKind}:${dropValue}`)).join('') ||
+                    '<div class="empty-state" style="padding:14px;">Drop task here</div>'
                   }</div>`
             }
           </section>`;
@@ -2467,13 +2481,16 @@ function computeProjectFolderStats(projectLabel, visibleItems) {
 
 function renderFolderCardHtml(s, showBoardHint = false) {
   return `
-    <button type="button" class="folder-card" data-open-folder="${escapeHtml(s.label)}">
+    <div role="button" tabindex="0" class="folder-card" data-open-folder="${escapeHtml(s.label)}"${showBoardHint ? ` draggable="true" data-drag-kind="folder" data-drag-id="${escapeHtml(s.label)}"` : ''}>
       <div class="folder-card-head">
         <span class="folder-card-name">
-          <span class="lang-dot" style="background:${s.color}" title="Status: ${escapeHtml(s.stateLabel)}"></span>
+          <span class="lang-dot" style="background:${s.color}" title="Status: ${escapeHtml(s.stateLabel)}" aria-hidden="true"></span>
           <span>${escapeHtml(s.label)}</span>
         </span>
-        <span class="badge ${s.badgeClass}">${escapeHtml(s.stateLabel)}</span>
+        <button type="button" class="badge badge-clickable ${s.badgeClass}" data-change-proj-status="${escapeHtml(s.label)}" aria-haspopup="menu" aria-expanded="false" title="Change project status">
+          <span>${escapeHtml(s.stateLabel)}</span>
+          <span class="badge-caret" aria-hidden="true">▾</span>
+        </button>
       </div>
 
       <div class="proj-progress-wrap">
@@ -2499,10 +2516,10 @@ function renderFolderCardHtml(s, showBoardHint = false) {
       }
 
       <div class="folder-card-foot">
-        <span>${showBoardHint ? 'Open project board' : `${s.visibleCount} matching`}</span>
-        <span class="folder-card-open">Enter →</span>
+        <span>${showBoardHint ? 'Drag or open board' : `${s.visibleCount} matching`}</span>
+        <span class="folder-card-open">Enter&nbsp;→</span>
       </div>
-    </button>
+    </div>
   `;
 }
 
@@ -2575,10 +2592,10 @@ function renderProjectFoldersOuterHtml(items, layout) {
           .map((c) => {
             const isCollapsed = collapsed.has(c.key);
             return `
-            <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}" data-col-status="${escapeHtml(c.stateKey)}">
+            <section class="board-col ${isCollapsed ? 'is-collapsed' : ''}" data-drop-kind="folder-status" data-drop-value="${escapeHtml(c.stateKey)}" data-col-status="${escapeHtml(c.stateKey)}">
               <button type="button" class="task-group-head" data-toggle-group="${escapeHtml(c.key)}" aria-expanded="${!isCollapsed}">
                 <span class="task-group-head-left">
-                  <span class="group-chevron">▾</span>
+                  <span class="group-chevron" aria-hidden="true">▾</span>
                   <span>${escapeHtml(c.label)}</span>
                 </span>
                 <span class="group-count">${c.projects.length}</span>
@@ -2588,7 +2605,7 @@ function renderProjectFoldersOuterHtml(items, layout) {
                   ? ''
                   : `<div class="board-col-cards">${
                       c.projects.map((s) => renderFolderCardHtml(s, true)).join('') ||
-                      '<div class="empty-state" style="padding:14px;">No projects</div>'
+                      '<div class="empty-state" style="padding:14px;">Drop project here</div>'
                     }</div>`
               }
             </section>`;
@@ -3034,6 +3051,16 @@ function renderTasksView(container) {
         state.taskFilter.activeFolderProject = el.dataset.openFolder;
         refreshListOnly();
       });
+      if (el.getAttribute('role') === 'button') {
+        el.addEventListener('keydown', (e) => {
+          if (e.target !== el) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            state.taskFilter.activeFolderProject = el.dataset.openFolder;
+            refreshListOnly();
+          }
+        });
+      }
     });
   };
 
@@ -3193,11 +3220,122 @@ function renderTasksView(container) {
     });
   };
 
+  const bindBoardDragAndDrop = (root) => {
+    let draggedPayload = null;
+
+    root.querySelectorAll('[draggable="true"][data-drag-kind]').forEach((card) => {
+      card.addEventListener('dragstart', (e) => {
+        draggedPayload = {
+          kind: card.dataset.dragKind,
+          id: card.dataset.dragId,
+          from: card.dataset.dragFrom || '',
+        };
+        card.classList.add('is-dragging');
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', JSON.stringify(draggedPayload));
+        }
+      });
+
+      card.addEventListener('dragend', () => {
+        card.classList.remove('is-dragging');
+        draggedPayload = null;
+        root.querySelectorAll('.board-col.is-drag-over').forEach((c) => c.classList.remove('is-drag-over'));
+      });
+    });
+
+    root.querySelectorAll('.board-col[data-drop-kind]').forEach((col) => {
+      col.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        col.classList.add('is-drag-over');
+      });
+
+      col.addEventListener('dragleave', (e) => {
+        if (!col.contains(e.relatedTarget)) {
+          col.classList.remove('is-drag-over');
+        }
+      });
+
+      col.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        col.classList.remove('is-drag-over');
+        let payload = draggedPayload;
+        if (!payload && e.dataTransfer) {
+          try {
+            payload = JSON.parse(e.dataTransfer.getData('text/plain') || 'null');
+          } catch {
+            payload = null;
+          }
+        }
+        if (!payload || !payload.id) return;
+
+        const dropKind = col.dataset.dropKind;
+        const dropVal = col.dataset.dropValue ?? '';
+
+        if (payload.kind === 'folder' && dropKind === 'folder-status') {
+          await quickSetProjectStatus(payload.id, dropVal);
+          return;
+        }
+
+        if (payload.kind === 'task') {
+          const item = (state.tasksDoc.items || []).find((x) => x.id === payload.id);
+          if (!item) return;
+
+          if (dropKind === 'task-status') {
+            if (getTaskStatusKey(item) === dropVal) return;
+            item.status = dropVal === 'closed' ? 'done' : dropVal;
+            item.done = dropVal === 'closed';
+            item.onHold = dropVal === 'hold';
+            item.kind = dropVal === 'idea' ? 'idea' : 'task';
+            item.updatedAt = Date.now();
+            renderAll();
+            if (dropVal === 'closed' && state.taskFilter.status === 'active') {
+              toast('Moved to Closed (switch Status filter to All or Done to view)');
+            }
+            await saveTasks(`Move task to ${getTaskStatusLabel(dropVal)}: ${item.title}`);
+            return;
+          }
+
+          if (dropKind === 'task-project') {
+            if (String(item.projectId || '').toLowerCase() === dropVal.toLowerCase()) return;
+            item.projectId = dropVal;
+            item.updatedAt = Date.now();
+            renderAll();
+            await saveTasks(`Move task to project ${dropVal || 'Unassigned'}: ${item.title}`);
+            return;
+          }
+
+          if (dropKind === 'task-tag') {
+            const fromTag = payload.from.startsWith('task-tag:') ? payload.from.slice('task-tag:'.length) : '';
+            if (fromTag.toLowerCase() === dropVal.toLowerCase()) return;
+            let nextTags = Array.isArray(item.tags) ? [...item.tags] : [];
+            if (!dropVal) {
+              nextTags = [];
+            } else {
+              if (fromTag) {
+                nextTags = nextTags.filter((tg) => tg.toLowerCase() !== fromTag.toLowerCase());
+              }
+              if (!nextTags.some((tg) => tg.toLowerCase() === dropVal.toLowerCase())) {
+                nextTags.push(dropVal);
+              }
+            }
+            item.tags = nextTags;
+            item.updatedAt = Date.now();
+            renderAll();
+            await saveTasks(`Move task tag to ${dropVal ? `#${dropVal}` : 'Untagged'}: ${item.title}`);
+          }
+        }
+      });
+    });
+  };
+
   const bindListInteractions = () => {
     bindTaskRowEvents(listHost);
     bindTableStatusButtons(listHost);
     bindFolderRowInteractions(listHost);
     bindTableInlineEdits(listHost);
+    bindBoardDragAndDrop(listHost);
     listHost.querySelectorAll('[data-toggle-group]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.toggleGroup;
