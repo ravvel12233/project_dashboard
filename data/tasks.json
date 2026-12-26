@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": 1798314497065,
+  "updatedAt": 1798314497933,
   "items": [
     {
       "id": "rem_20261226_06",
@@ -12,15 +12,15 @@
         "code-chats",
         "review"
       ],
-      "status": "todo",
+      "status": "done",
       "priority": "medium",
       "dateKey": null,
       "dueHour": null,
-      "done": false,
+      "done": true,
       "onHold": false,
       "url": "",
       "createdAt": 1766764800000,
-      "updatedAt": 1798314379022
+      "updatedAt": 1798314497560
     },
     {
       "id": "rem_20261226_01",
@@ -52,15 +52,15 @@
         "backlog",
         "setup"
       ],
-      "status": "todo",
+      "status": "done",
       "priority": "medium",
       "dateKey": "2026-12-27",
       "dueHour": null,
-      "done": false,
+      "done": true,
       "onHold": false,
       "url": "",
       "createdAt": 1766760000000,
-      "updatedAt": 1798314375006
+      "updatedAt": 1798314497304
     },
     {
       "id": "rem_20261226_03",
@@ -92,15 +92,15 @@
         "research",
         "ui"
       ],
-      "status": "idea",
+      "status": "done",
       "priority": "low",
       "dateKey": null,
       "dueHour": null,
-      "done": false,
+      "done": true,
       "onHold": false,
       "url": "",
       "createdAt": 1766760000000,
-      "updatedAt": 1766760000000
+      "updatedAt": 1798314497745
     },
     {
       "id": "rem_20261226_05",
@@ -112,15 +112,15 @@
         "security",
         "automation"
       ],
-      "status": "todo",
+      "status": "done",
       "priority": "low",
       "dateKey": null,
       "dueHour": null,
-      "done": false,
+      "done": true,
       "onHold": false,
       "url": "",
       "createdAt": 1766760000000,
-      "updatedAt": 1766760000000
+      "updatedAt": 1798314497932
     }
   ]
 }
