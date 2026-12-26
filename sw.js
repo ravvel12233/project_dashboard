@@ -1,4 +1,4 @@
-const CACHE_NAME = 'project-dashboard-v7';
+const CACHE_NAME = 'project-dashboard-v8';
 const SHELL_ASSETS = [
   './',
   './index.html',

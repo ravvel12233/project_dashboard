@@ -660,10 +660,14 @@ button, input, select, textarea { font: inherit; color: inherit; }
   color: var(--text-secondary);
   white-space: nowrap;
 }
-.badge-active { color: var(--green); border-color: rgba(52, 211, 153, 0.3); background: rgba(52, 211, 153, 0.1); }
-.badge-planning { color: var(--accent); border-color: var(--accent-border); background: var(--accent-bg); }
-.badge-paused { color: var(--amber); border-color: rgba(251, 191, 36, 0.3); background: rgba(251, 191, 36, 0.1); }
-.badge-archived { color: var(--text-muted); }
+.badge-active { color: var(--green); border-color: rgba(52, 211, 153, 0.34); background: rgba(52, 211, 153, 0.11); }
+.badge-in_progress { color: var(--accent); border-color: var(--accent-border); background: var(--accent-bg); }
+.badge-planning { color: var(--violet); border-color: rgba(167, 139, 250, 0.34); background: rgba(167, 139, 250, 0.12); }
+.badge-hold, .badge-paused { color: var(--amber); border-color: rgba(251, 191, 36, 0.34); background: rgba(251, 191, 36, 0.11); }
+.badge-closed, .badge-archived { color: var(--text-muted); border-color: rgba(148, 163, 184, 0.22); background: rgba(148, 163, 184, 0.08); }
+
+.project-card.clickable-project { cursor: pointer; }
+.project-card.clickable-project:hover { border-color: var(--accent-border); }
 
 .prio-high { color: var(--rose); border-color: rgba(251, 113, 133, 0.34); background: rgba(251, 113, 133, 0.11); }
 .prio-medium { color: var(--amber); border-color: rgba(251, 191, 36, 0.32); background: rgba(251, 191, 36, 0.1); }
@@ -917,10 +921,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .folder-card:hover .folder-card-open { color: var(--accent); }
 
 /* Auto-Calculated Project State Pills & Progress Bars */
-.state-open { color: var(--accent); border-color: var(--accent-border); background: var(--accent-bg); }
-.state-in_progress { color: var(--violet); border-color: rgba(167, 139, 250, 0.35); background: rgba(167, 139, 250, 0.13); }
-.state-ideas { color: var(--amber); border-color: rgba(251, 191, 36, 0.34); background: rgba(251, 191, 36, 0.11); }
-.state-closed { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.12); }
+.state-open, .state-todo { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.12); }
+.state-in_progress { color: var(--accent); border-color: var(--accent-border); background: var(--accent-bg); }
+.state-ideas, .state-planning { color: var(--violet); border-color: rgba(167, 139, 250, 0.35); background: rgba(167, 139, 250, 0.13); }
+.state-hold { color: var(--amber); border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.12); }
+.state-closed { color: var(--text-muted); border-color: rgba(148, 163, 184, 0.25); background: rgba(148, 163, 184, 0.09); }
 
 .proj-progress-wrap {
   display: flex;
@@ -1013,8 +1018,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
   width: 100%;
   border-collapse: collapse;
   font-size: 12.5px;
-  min-width: 620px;
+  min-width: 780px;
 }
+.task-table td.task-body { min-width: 240px; }
+.task-table td.task-body .task-title { word-break: normal; overflow-wrap: break-word; }
+.task-table td:not(.task-body) { white-space: nowrap; }
 .task-table th {
   text-align: left;
   padding: 8px 10px;
@@ -1025,6 +1033,44 @@ button, input, select, textarea { font: inherit; color: inherit; }
   color: var(--text-muted);
   border-bottom: 1px solid var(--border-hairline);
   white-space: nowrap;
+}
+.task-table th.sortable-th {
+  cursor: pointer;
+  user-select: none;
+  transition: color 140ms ease, background 140ms ease;
+}
+.task-table th.sortable-th:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.04);
+}
+.task-table th.sortable-th.is-sorted { color: var(--accent); }
+.sort-rank-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+.sort-rank-badge.secondary {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-hairline);
+  color: var(--text-secondary);
+}
+.table-sort-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
 }
 .task-table td {
   padding: 9px 10px;

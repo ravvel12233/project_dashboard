@@ -46,6 +46,24 @@ const LANG_COLORS = {
   Go: '#00add8',
 };
 
+const PROJECT_STATUS_META = {
+  active: { key: 'active', label: 'Active', color: '#34d399', badgeClass: 'badge-active' },
+  in_progress: { key: 'in_progress', label: 'In Progress', color: '#38bdf8', badgeClass: 'badge-in_progress' },
+  planning: { key: 'planning', label: 'Planning', color: '#a78bfa', badgeClass: 'badge-planning' },
+  hold: { key: 'hold', label: 'Hold', color: '#fbbf24', badgeClass: 'badge-hold' },
+  closed: { key: 'closed', label: 'Closed', color: '#64748b', badgeClass: 'badge-closed' },
+};
+
+function normalizeProjectStatus(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'paused' || s === 'on_hold' || s === 'hold') return 'hold';
+  if (s === 'archived' || s === 'closed' || s === 'done') return 'closed';
+  if (s === 'in_progress' || s === 'in-progress') return 'in_progress';
+  if (s === 'planning' || s === 'ideas' || s === 'idea') return 'planning';
+  if (s === 'active' || s === 'todo' || s === 'open') return 'active';
+  return '';
+}
+
 const DEFAULT_SETTINGS = {
   owner: 'ravvel12233',
   repo: 'project_dashboard',
@@ -83,6 +101,8 @@ const state = {
     projectMode: loadUiPrefs().taskProjectMode || 'inline', // 'inline' | 'folders'
     activeFolderProject: null, // project label when drilled into Folders mode
     layout: loadUiPrefs().taskLayout || 'list', // 'list' | 'cards' | 'table' | 'board'
+    tableSortStack: [], // [{ col, dir: 'asc'|'desc' }] — index 0 is last double-clicked column (primary)
+    folderTableSortStack: [], // same multi-column stack for outer Folders table
     collapsedGroups: new Set(),
     openMenu: null, // 'status' | 'type' | 'project' | 'group' | 'view' | null
     projectSearch: '',
@@ -237,6 +257,40 @@ function toast(msg, kind = 'ok') {
   setTimeout(() => el.remove(), 3600);
 }
 
+function deriveTaskBasedProjectStatus(projectId) {
+  const key = String(projectId || '').toLowerCase();
+  const tasks = (state.tasksDoc.items || []).filter(
+    (t) => String(t.projectId || '').toLowerCase() === key
+  );
+  if (!tasks.length) return '';
+  const openTasks = tasks.filter((t) => !t.done);
+  if (openTasks.length === 0) return 'closed';
+  if (openTasks.some((t) => t.status === 'in_progress')) return 'in_progress';
+  if (openTasks.every((t) => t.onHold || t.status === 'hold')) return 'hold';
+  if (openTasks.every((t) => t.kind === 'idea' || t.status === 'idea')) return 'planning';
+  return 'active';
+}
+
+function getProjectStatusMeta(projectId) {
+  const key = String(projectId || '').trim().toLowerCase();
+  if (!key || key === 'general' || key === 'unassigned') {
+    return PROJECT_STATUS_META.active;
+  }
+  const ov = (state.projectsDoc.projects || []).find(
+    (p) => (p.id || p.name || '').toLowerCase() === key || (p.repo || '').toLowerCase() === key
+  );
+  const repo = (state.liveRepos || []).find(
+    (r) => r.name.toLowerCase() === key || String(r.fullName || '').toLowerCase() === key
+  );
+
+  // Explicit manual override wins unless set to 'auto' or empty
+  const manual = ov?.status && ov.status !== 'auto' ? normalizeProjectStatus(ov.status) : '';
+  const derived = deriveTaskBasedProjectStatus(projectId);
+  const fallback = repo?.archived ? 'closed' : 'active';
+  const resolvedKey = manual || derived || fallback;
+  return PROJECT_STATUS_META[resolvedKey] || PROJECT_STATUS_META.active;
+}
+
 function getMergedProjects() {
   // Projects tab pulls strictly from live GitHub repositories.
   // data/projects.json acts purely as optional metadata overrides (pinned, status, notes, liveUrl) for matching repos.
@@ -250,6 +304,9 @@ function getMergedProjects() {
 
   const list = (state.liveRepos || []).map((r) => {
     const ov = overrides.get(r.name.toLowerCase()) || overrides.get(String(r.fullName || '').toLowerCase()) || null;
+    const manualStatus = ov?.status && ov.status !== 'auto' ? normalizeProjectStatus(ov.status) : '';
+    const autoStatus = deriveTaskBasedProjectStatus(r.name) || (r.archived ? 'closed' : 'active');
+    const resolvedStatus = manualStatus || autoStatus;
     return {
       id: r.name,
       name: r.name,
@@ -263,7 +320,8 @@ function getMergedProjects() {
       private: r.private,
       defaultBranch: r.defaultBranch || 'main',
       pushedAt: r.pushedAt || '',
-      status: ov?.status || (r.archived ? 'archived' : 'active'),
+      status: resolvedStatus,
+      rawStatus: ov?.status || 'auto',
       pinned: Boolean(ov?.pinned),
       notes: ov?.notes || r.description || '',
       tags: Array.from(new Set([...(ov?.tags || []), ...(r.topics || [])])),
@@ -608,11 +666,11 @@ function renderSidebarAndChrome() {
   const shown = pinned.length ? pinned : projects.slice(0, 5);
   pinnedList.innerHTML = shown
     .map((p) => {
-      const color = LANG_COLORS[p.language] || '#38bdf8';
+      const stMeta = getProjectStatusMeta(p.id);
       const active = state.scopeProjectId.toLowerCase() === p.id.toLowerCase();
       const openCount = getOpenTaskCountForProject(p.id);
-      return `<button class="pinned-item ${active ? 'active' : ''}" data-pin-project="${escapeHtml(p.id)}">
-        <span class="lang-dot" style="background:${color}"></span>
+      return `<button class="pinned-item ${active ? 'active' : ''}" data-pin-project="${escapeHtml(p.id)}" title="${escapeHtml(p.name)} · Status: ${escapeHtml(stMeta.label)}">
+        <span class="lang-dot" style="background:${stMeta.color}"></span>
         <span class="p-name">${escapeHtml(p.name)}</span>
         ${openCount ? `<span class="p-count">${openCount}</span>` : ''}
       </button>`;
@@ -817,10 +875,21 @@ function renderHomeView(container) {
 // ============================================================================
 // View 2: Projects
 // ============================================================================
+function openProjectInTasksFolder(projectId) {
+  state.scopeProjectId = '';
+  state.view = 'tasks';
+  state.taskFilter.groupBy = 'project';
+  state.taskFilter.projectMode = 'folders';
+  state.taskFilter.activeFolderProject = projectId;
+  state.taskFilter.openMenu = null;
+  saveUiPrefs({ taskGroupBy: 'project', taskProjectMode: 'folders' });
+  closeMobileSidebar();
+  renderAll();
+}
+
 function renderProjectCardHtml(p, compact = false) {
-  const color = LANG_COLORS[p.language] || '#38bdf8';
+  const stMeta = getProjectStatusMeta(p.id);
   const openTasks = getOpenTaskCountForProject(p.id);
-  const statusClass = `badge-${p.status || 'active'}`;
   const isScoped = state.scopeProjectId.toLowerCase() === p.id.toLowerCase();
 
   const metaParts = [
@@ -831,16 +900,16 @@ function renderProjectCardHtml(p, compact = false) {
   ].filter(Boolean);
 
   return `
-    <article class="glass-card interactive project-card">
+    <article class="glass-card interactive project-card clickable-project" data-open-project-tasks="${escapeHtml(p.id)}" title="Open ${escapeHtml(p.name)} in Tasks">
       <div class="project-card-top">
         <div class="project-title-wrap">
           <div class="project-name">
-            <span class="lang-dot" style="background:${color}"></span>
+            <span class="lang-dot" style="background:${stMeta.color}" title="Status: ${escapeHtml(stMeta.label)}"></span>
             <span title="${escapeHtml(p.title)}">${escapeHtml(p.title)}</span>
           </div>
           ${!compact ? `<div class="project-repo-slug">${escapeHtml(p.repo)}${p.private ? ' · private' : ''}</div>` : ''}
         </div>
-        <span class="badge ${statusClass}">${escapeHtml(p.status || 'active')}</span>
+        <span class="badge ${stMeta.badgeClass}">${escapeHtml(stMeta.label)}</span>
       </div>
       <p class="project-desc">${escapeHtml(p.notes || 'No project notes yet.')}</p>
       <div class="project-meta-strip">
@@ -865,7 +934,8 @@ function renderProjectsView(container) {
   const st = state.projectFilter.status;
 
   const filtered = allProjects.filter((p) => {
-    if (st !== 'all' && (p.status || 'active') !== st) return false;
+    const resolved = getProjectStatusMeta(p.id).key;
+    if (st !== 'all' && resolved !== st) return false;
     if (q) {
       const hay = `${p.title} ${p.name} ${p.repo} ${p.notes} ${(p.tags || []).join(' ')} ${p.language}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -873,16 +943,20 @@ function renderProjectsView(container) {
     return true;
   });
 
+  const projStatusTabs = [
+    ['all', `All (${allProjects.length})`],
+    ['active', 'Active'],
+    ['in_progress', 'In Progress'],
+    ['planning', 'Planning'],
+    ['hold', 'Hold'],
+    ['closed', 'Closed'],
+  ];
+
   container.innerHTML = `
     <div class="toolbar-row">
       <div class="pill-tabs">
-        ${['all', 'active', 'planning', 'paused', 'archived']
-          .map(
-            (s) =>
-              `<button class="pill-tab ${st === s ? 'active' : ''}" data-p-status="${s}">${
-                s === 'all' ? `All (${allProjects.length})` : s[0].toUpperCase() + s.slice(1)
-              }</button>`
-          )
+        ${projStatusTabs
+          .map(([s, label]) => `<button class="pill-tab ${st === s ? 'active' : ''}" data-p-status="${s}">${label}</button>`)
           .join('')}
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -919,8 +993,16 @@ function renderProjectsView(container) {
 }
 
 function bindProjectCardEvents(container) {
+  container.querySelectorAll('[data-open-project-tasks]').forEach((cardEl) => {
+    cardEl.addEventListener('click', (e) => {
+      if (e.target.closest('button, a')) return;
+      openProjectInTasksFolder(cardEl.dataset.openProjectTasks);
+    });
+  });
+
   container.querySelectorAll('[data-scope-project]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
       const id = btn.dataset.scopeProject;
       state.scopeProjectId = state.scopeProjectId === id ? '' : id;
       renderAll();
@@ -928,18 +1010,20 @@ function bindProjectCardEvents(container) {
   });
 
   container.querySelectorAll('[data-edit-project]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
       const p = getMergedProjects().find((x) => x.id === btn.dataset.editProject);
       if (p) openProjectModal(p);
     });
   });
 
   container.querySelectorAll('[data-pin-toggle]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
       const id = btn.dataset.pinToggle;
       const merged = getMergedProjects().find((x) => x.id === id);
       if (!merged) return;
-      upsertProjectEntry({ ...merged, pinned: !merged.pinned });
+      upsertProjectEntry({ ...merged, status: merged.rawStatus || merged.status, pinned: !merged.pinned });
       await saveProjects(`${merged.pinned ? 'Unpin' : 'Pin'} project ${merged.name}`);
       renderAll();
     });
@@ -970,16 +1054,135 @@ function upsertProjectEntry(projectObj) {
 // ============================================================================
 // View 3: Work Tasks & Ideas
 // ============================================================================
+function getTaskStatusKey(t) {
+  if (t.done || t.status === 'done' || t.status === 'closed') return 'closed';
+  if (t.onHold || t.status === 'hold') return 'hold';
+  if (t.status === 'in_progress') return 'in_progress';
+  if (t.kind === 'idea' || t.status === 'idea') return 'idea';
+  return 'todo';
+}
+
+function getTaskStatusLabel(key) {
+  return { todo: 'To Do', in_progress: 'In Progress', idea: 'Ideas', hold: 'Hold', closed: 'Closed' }[key] || 'To Do';
+}
+
+function pushSortColumn(stack, col) {
+  if (stack.length > 0 && stack[0].col === col) {
+    stack[0].dir = stack[0].dir === 'asc' ? 'desc' : 'asc';
+    return stack;
+  }
+  const rest = stack.filter((s) => s.col !== col);
+  return [{ col, dir: 'asc' }, ...rest];
+}
+
+function compareTasksByCol(a, b, col) {
+  if (col === 'done') return (a.done ? 1 : 0) - (b.done ? 1 : 0);
+  if (col === 'title') return String(a.title || '').localeCompare(String(b.title || ''), undefined, { sensitivity: 'base' });
+  if (col === 'project') {
+    const pa = String(a.projectId || '').trim();
+    const pb = String(b.projectId || '').trim();
+    if (!pa && pb) return 1;
+    if (pa && !pb) return -1;
+    return pa.localeCompare(pb, undefined, { sensitivity: 'base' });
+  }
+  if (col === 'status') {
+    const order = { todo: 0, in_progress: 1, idea: 2, hold: 3, closed: 4 };
+    return (order[getTaskStatusKey(a)] ?? 9) - (order[getTaskStatusKey(b)] ?? 9);
+  }
+  if (col === 'priority') {
+    const order = { high: 0, medium: 1, low: 2, none: 3 };
+    return (order[a.priority] ?? 3) - (order[b.priority] ?? 3);
+  }
+  if (col === 'due') {
+    const da = a.dateKey ? `${a.dateKey}T${String(Math.floor(Number(a.dueHour ?? 23))).padStart(2, '0')}:${String(Math.round(((Number(a.dueHour ?? 23) % 1) * 60))).padStart(2, '0')}` : '';
+    const db = b.dateKey ? `${b.dateKey}T${String(Math.floor(Number(b.dueHour ?? 23))).padStart(2, '0')}:${String(Math.round(((Number(b.dueHour ?? 23) % 1) * 60))).padStart(2, '0')}` : '';
+    if (!da && db) return 1;
+    if (da && !db) return -1;
+    return da.localeCompare(db);
+  }
+  if (col === 'tags') {
+    const ta = (a.tags || []).join(', ').toLowerCase();
+    const tb = (b.tags || []).join(', ').toLowerCase();
+    if (!ta && tb) return 1;
+    if (ta && !tb) return -1;
+    return ta.localeCompare(tb);
+  }
+  return 0;
+}
+
+function compareFoldersByCol(a, b, col) {
+  if (col === 'label') return a.label.localeCompare(b.label, undefined, { sensitivity: 'base' });
+  if (col === 'state') {
+    const order = { active: 0, in_progress: 1, planning: 2, hold: 3, closed: 4 };
+    return (order[a.stateKey] ?? 9) - (order[b.stateKey] ?? 9);
+  }
+  if (col === 'progress') return a.completionPct - b.completionPct;
+  if (col === 'open') return a.openCount - b.openCount;
+  if (col === 'done') return a.doneCount - b.doneCount;
+  if (col === 'high') return a.highCount - b.highCount;
+  if (col === 'due') {
+    if (!a.nextDue && b.nextDue) return 1;
+    if (a.nextDue && !b.nextDue) return -1;
+    return a.nextDue.localeCompare(b.nextDue);
+  }
+  if (col === 'tags') {
+    const ta = a.topTags.join(', ').toLowerCase();
+    const tb = b.topTags.join(', ').toLowerCase();
+    if (!ta && tb) return 1;
+    if (ta && !tb) return -1;
+    return ta.localeCompare(tb);
+  }
+  return 0;
+}
+
+function sortWithStack(items, stack, comparator) {
+  if (!stack || !stack.length) return items;
+  return [...items].sort((a, b) => {
+    for (const rule of stack) {
+      const cmp = comparator(a, b, rule.col);
+      if (cmp !== 0) return rule.dir === 'desc' ? -cmp : cmp;
+    }
+    return 0;
+  });
+}
+
+function renderSortableTh(col, label, stack, attrName = 'data-sort-col', extraStyle = '') {
+  const idx = stack.findIndex((s) => s.col === col);
+  const active = idx >= 0;
+  const arrow = active ? (stack[idx].dir === 'asc' ? '↑' : '↓') : '';
+  const rankBadge = active
+    ? `<span class="sort-rank-badge ${idx > 0 ? 'secondary' : ''}">${arrow}${idx + 1}</span>`
+    : '';
+  return `<th class="sortable-th ${active ? 'is-sorted' : ''}" ${attrName}="${escapeHtml(col)}" title="Double-click to sort by ${escapeHtml(label)}"${extraStyle ? ` style="${extraStyle}"` : ''}>${escapeHtml(label)}${rankBadge}</th>`;
+}
+
+function renderSortStatusStrip(stack, labelsMap, clearBtnId) {
+  if (!stack.length) {
+    return `<div class="table-sort-bar"><span>Tip: Double-click any column header to sort (multi-column order: last clicked → previous).</span></div>`;
+  }
+  const summary = stack
+    .map((s, i) => `<strong>${i + 1}. ${escapeHtml(labelsMap[s.col] || s.col)} ${s.dir === 'asc' ? '↑' : '↓'}</strong>`)
+    .join(' → ');
+  return `<div class="table-sort-bar"><span>Sorted by: ${summary}</span><button type="button" class="btn btn-ghost btn-xs" id="${clearBtnId}">Reset sort</button></div>`;
+}
+
 function renderTaskRowHtml(t) {
   const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
   const dueStr = formatDue(t);
   const overdue = isOverdue(t);
   const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
+  const stKey = getTaskStatusKey(t);
   const metaChunks = [];
-  if (t.kind === 'idea') metaChunks.push('<span class="task-kind-tag idea">Idea</span>');
-  if (t.projectId) metaChunks.push(`<span>${escapeHtml(t.projectId)}</span>`);
+  if (stKey === 'idea') metaChunks.push('<span class="task-kind-tag idea">Idea</span>');
+  else if (stKey === 'hold') metaChunks.push('<span class="task-kind-tag" style="color:var(--amber);">Hold</span>');
+  else if (stKey === 'in_progress') metaChunks.push('<span class="task-kind-tag" style="color:var(--accent);">In progress</span>');
+  if (t.projectId) {
+    const pMeta = getProjectStatusMeta(t.projectId);
+    metaChunks.push(
+      `<span style="display:inline-flex;align-items:center;gap:5px;"><span class="lang-dot" style="background:${pMeta.color};width:6px;height:6px;" title="Project status: ${escapeHtml(pMeta.label)}"></span>${escapeHtml(t.projectId)}</span>`
+    );
+  }
   if (dueStr) metaChunks.push(`<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}${overdue ? ' · overdue' : ''}</span>`);
-  if (t.status === 'in_progress' && !t.done) metaChunks.push('<span>In progress</span>');
   if ((t.tags || []).length) metaChunks.push(`<span>${t.tags.map((tg) => `#${escapeHtml(tg)}`).join(' ')}</span>`);
 
   return `
@@ -1012,6 +1215,8 @@ function renderTaskCardHtml(t) {
   const dueStr = formatDue(t);
   const overdue = isOverdue(t);
   const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
+  const stKey = getTaskStatusKey(t);
+  const pMeta = t.projectId ? getProjectStatusMeta(t.projectId) : null;
 
   return `
     <article class="task-card ${t.done ? 'is-done' : ''}" data-task-id="${escapeHtml(t.id)}">
@@ -1027,12 +1232,16 @@ function renderTaskCardHtml(t) {
       ${t.notes ? `<p class="task-card-notes">${escapeHtml(t.notes)}</p>` : ''}
       <div class="task-meta">
         ${t.kind === 'idea' ? '<span class="task-kind-tag idea">Idea</span>' : ''}
-        ${t.projectId ? `<span class="badge">${escapeHtml(t.projectId)}</span>` : ''}
+        ${
+          t.projectId
+            ? `<span class="badge"><span class="lang-dot" style="background:${pMeta.color};width:6px;height:6px;"></span>${escapeHtml(t.projectId)}</span>`
+            : ''
+        }
         ${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}</span>` : ''}
         ${(t.tags || []).map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}
       </div>
       <div class="task-card-foot">
-        <span style="font-size:11px;color:var(--text-muted);text-transform:capitalize;">${escapeHtml((t.status || 'todo').replace('_', ' '))}</span>
+        <span style="font-size:11px;color:var(--text-muted);">${escapeHtml(getTaskStatusLabel(stKey))}</span>
         <div class="task-row-actions" style="opacity:1;">
           <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push to TapDeck" aria-label="Push to TapDeck">↗</button>
           <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit" aria-label="Edit">✎</button>
@@ -1051,27 +1260,35 @@ function renderTaskCardHtml(t) {
 
 function renderTaskTableHtml(items) {
   if (!items.length) return '<div class="empty-state">No tasks match these filters.</div>';
+  const stack = state.taskFilter.tableSortStack || [];
+  const sorted = sortWithStack(items, stack, compareTasksByCol);
+  const colLabels = { done: 'Done', title: 'Task', project: 'Project', status: 'Status', priority: 'Priority', due: 'Due', tags: 'Tags' };
+
   return `
+    ${renderSortStatusStrip(stack, colLabels, 'clearTaskSortBtn')}
     <div class="task-table-wrap">
       <table class="task-table">
         <thead>
           <tr>
-            <th style="width:34px;"></th>
-            <th>Task</th>
-            <th>Project</th>
-            <th>Priority</th>
-            <th>Due</th>
-            <th>Tags</th>
+            ${renderSortableTh('done', '✓', stack, 'data-sort-col', 'width:38px;')}
+            ${renderSortableTh('title', 'Task', stack, 'data-sort-col')}
+            ${renderSortableTh('project', 'Project', stack, 'data-sort-col')}
+            ${renderSortableTh('status', 'Status', stack, 'data-sort-col')}
+            ${renderSortableTh('priority', 'Priority', stack, 'data-sort-col')}
+            ${renderSortableTh('due', 'Due', stack, 'data-sort-col')}
+            ${renderSortableTh('tags', 'Tags', stack, 'data-sort-col')}
             <th style="text-align:right;">Actions</th>
           </tr>
         </thead>
         <tbody>
-          ${items
+          ${sorted
             .map((t) => {
               const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
               const dueStr = formatDue(t);
               const overdue = isOverdue(t);
               const prioClass = t.priority && t.priority !== 'none' ? `prio-${t.priority}` : '';
+              const stKey = getTaskStatusKey(t);
+              const pMeta = t.projectId ? getProjectStatusMeta(t.projectId) : null;
               return `
                 <tr class="${t.done ? 'is-done' : ''}">
                   <td>
@@ -1079,9 +1296,13 @@ function renderTaskTableHtml(items) {
                   </td>
                   <td class="task-body" data-edit-task="${escapeHtml(t.id)}">
                     <div class="task-title"${rtl}>${escapeHtml(t.title)}</div>
-                    ${t.kind === 'idea' ? '<span class="task-kind-tag idea">Idea</span>' : ''}
                   </td>
-                  <td>${t.projectId ? `<span class="badge">${escapeHtml(t.projectId)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
+                  <td>${
+                    t.projectId
+                      ? `<span class="badge"><span class="lang-dot" style="background:${pMeta.color};width:6px;height:6px;"></span>${escapeHtml(t.projectId)}</span>`
+                      : '<span style="color:var(--text-muted);">—</span>'
+                  }</td>
+                  <td><span class="badge state-${stKey === 'idea' ? 'ideas' : stKey}">${escapeHtml(getTaskStatusLabel(stKey))}</span></td>
                   <td><span style="display:inline-flex;align-items:center;gap:6px;text-transform:capitalize;color:var(--text-secondary);"><span class="prio-dot ${prioClass}"></span>${escapeHtml(t.priority || 'none')}</span></td>
                   <td>${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">${escapeHtml(dueStr)}</span>` : '<span style="color:var(--text-muted);">—</span>'}</td>
                   <td>${(t.tags || []).length ? t.tags.map((tg) => `<span class="muted-chip" style="margin-right:3px;">#${escapeHtml(tg)}</span>`).join('') : '<span style="color:var(--text-muted);">—</span>'}</td>
@@ -1133,25 +1354,26 @@ function buildTaskGroups(items, groupBy) {
     for (const t of items) {
       const label = t.projectId || 'Unassigned';
       const key = `proj:${label.toLowerCase()}`;
-      if (!groups.has(key)) groups.set(key, { key, label, items: [] });
+      if (!groups.has(key)) groups.set(key, { key, label, items: [], statusMeta: getProjectStatusMeta(label) });
       groups.get(key).items.push(t);
     }
     return Array.from(groups.values()).sort((a, b) => a.label.localeCompare(b.label));
   }
 
-  // Status columns (used by Board layout when groupBy === 'none')
+  // 5-column Kanban Board: To Do / In Progress / Ideas / Hold / Closed
   const cols = [
     { key: 'st:todo', label: 'To Do', items: [] },
     { key: 'st:in_progress', label: 'In Progress', items: [] },
     { key: 'st:idea', label: 'Ideas', items: [] },
-    { key: 'st:done', label: 'Done', items: [] },
+    { key: 'st:hold', label: 'Hold', items: [] },
+    { key: 'st:closed', label: 'Closed', items: [] },
   ];
   const byKey = new Map(cols.map((c) => [c.key, c]));
   for (const t of items) {
-    const st = t.done ? 'done' : t.status === 'in_progress' ? 'in_progress' : t.kind === 'idea' || t.status === 'idea' ? 'idea' : 'todo';
+    const st = getTaskStatusKey(t);
     byKey.get(`st:${st}`).items.push(t);
   }
-  return cols.filter((c) => c.items.length > 0 || c.key === 'st:todo' || c.key === 'st:in_progress');
+  return cols;
 }
 
 function renderItemsInLayout(items, layout) {
@@ -1180,6 +1402,7 @@ function renderTaskBoardHtml(items, groupBy) {
             <button type="button" class="task-group-head" data-toggle-group="${escapeHtml(g.key)}" aria-expanded="${!isCollapsed}">
               <span class="task-group-head-left">
                 <span class="group-chevron">▾</span>
+                ${g.statusMeta ? `<span class="lang-dot" style="background:${g.statusMeta.color}" title="Status: ${escapeHtml(g.statusMeta.label)}"></span>` : ''}
                 <span>${escapeHtml(g.label)}</span>
               </span>
               <span class="group-count">${g.items.length}</span>
@@ -1236,15 +1459,12 @@ function getFilteredSortedTasks() {
 }
 
 function getProjectColorDot(projectName) {
-  const proj = getMergedProjects().find((p) => p.id.toLowerCase() === String(projectName || '').toLowerCase());
-  return LANG_COLORS[proj?.language] || '#38bdf8';
+  return getProjectStatusMeta(projectName).color;
 }
 
 /**
- * Automatically derives project-level properties from ALL tasks belonging to that project:
- * - state: 'closed' (all tasks done) | 'in_progress' | 'open' | 'ideas'
- * - progress % (doneCount / totalCount)
- * - open / done / high / overdue / idea counts, earliest next due date, top tags
+ * Automatically derives project-level properties from ALL tasks belonging to that project
+ * harmonized with the project's unified status (Active / In Progress / Planning / Hold / Closed).
  */
 function computeProjectFolderStats(projectLabel, visibleItems) {
   const key = String(projectLabel || 'Unassigned').toLowerCase();
@@ -1256,23 +1476,18 @@ function computeProjectFolderStats(projectLabel, visibleItems) {
   const openTasks = allForProject.filter((t) => !t.done);
   const openCount = openTasks.length;
   const inProgressCount = openTasks.filter((t) => t.status === 'in_progress').length;
-  const ideaCount = openTasks.filter((t) => t.kind === 'idea').length;
+  const holdCount = openTasks.filter((t) => t.onHold || t.status === 'hold').length;
+  const ideaCount = openTasks.filter((t) => t.kind === 'idea' || t.status === 'idea').length;
   const highCount = openTasks.filter((t) => t.priority === 'high').length;
   const overdueCount = openTasks.filter(isOverdue).length;
   const completionPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
 
-  let stateKey = 'open';
-  let stateLabel = 'Open';
-  if (totalCount > 0 && openCount === 0) {
-    stateKey = 'closed';
-    stateLabel = 'Closed';
-  } else if (inProgressCount > 0) {
-    stateKey = 'in_progress';
-    stateLabel = 'In Progress';
-  } else if (openCount > 0 && openCount === ideaCount) {
-    stateKey = 'ideas';
-    stateLabel = 'Ideas';
-  }
+  const stMeta = getProjectStatusMeta(projectLabel);
+  // If all tasks for this project are done, reflect Closed automatically unless project has 0 tasks
+  const resolvedMeta =
+    totalCount > 0 && openCount === 0
+      ? PROJECT_STATUS_META.closed
+      : stMeta;
 
   const datedOpen = openTasks.filter((t) => t.dateKey).sort((a, b) => (a.dateKey || '').localeCompare(b.dateKey || ''));
   const nextDueItem = datedOpen[0] || null;
@@ -1294,18 +1509,20 @@ function computeProjectFolderStats(projectLabel, visibleItems) {
 
   return {
     label: projectLabel,
-    color: getProjectColorDot(projectLabel),
+    color: resolvedMeta.color,
     visibleCount: visibleItems.length,
     totalCount,
     openCount,
     doneCount,
     inProgressCount,
+    holdCount,
     ideaCount,
     highCount,
     overdueCount,
     completionPct,
-    stateKey,
-    stateLabel,
+    stateKey: resolvedMeta.key,
+    stateLabel: resolvedMeta.label,
+    badgeClass: resolvedMeta.badgeClass,
     nextDue,
     nextDueOverdue,
     topTags,
@@ -1317,10 +1534,10 @@ function renderFolderCardHtml(s, showBoardHint = false) {
     <button type="button" class="folder-card" data-open-folder="${escapeHtml(s.label)}">
       <div class="folder-card-head">
         <span class="folder-card-name">
-          <span class="lang-dot" style="background:${s.color}"></span>
+          <span class="lang-dot" style="background:${s.color}" title="Status: ${escapeHtml(s.stateLabel)}"></span>
           <span>${escapeHtml(s.label)}</span>
         </span>
-        <span class="badge state-${s.stateKey}">${escapeHtml(s.stateLabel)}</span>
+        <span class="badge ${s.badgeClass}">${escapeHtml(s.stateLabel)}</span>
       </div>
 
       <div class="proj-progress-wrap">
@@ -1334,6 +1551,7 @@ function renderFolderCardHtml(s, showBoardHint = false) {
         <span class="badge">${s.openCount} open</span>
         ${s.highCount ? `<span class="badge prio-high">${s.highCount} high</span>` : ''}
         ${s.overdueCount ? `<span class="badge prio-high">${s.overdueCount} overdue</span>` : ''}
+        ${s.holdCount ? `<span class="badge badge-hold">${s.holdCount} hold</span>` : ''}
         ${s.ideaCount ? `<span class="badge kind-idea">${s.ideaCount} idea${s.ideaCount === 1 ? '' : 's'}</span>` : ''}
         ${s.nextDue ? `<span class="task-due ${s.nextDueOverdue ? 'overdue' : ''}" style="align-self:center;">📅 ${escapeHtml(s.nextDue)}</span>` : ''}
       </div>
@@ -1363,18 +1581,17 @@ function renderProjectFoldersOuterHtml(items, layout) {
     return `<div class="folder-cards-grid">${statsList.map((s) => renderFolderCardHtml(s, false)).join('')}</div>`;
   }
 
-  // 2. BOARD (KANBAN) LAYOUT: Collapsible Kanban columns grouped by auto-calculated project state
+  // 2. BOARD (KANBAN) LAYOUT: 5 collapsible Kanban columns (To Do / In Progress / Ideas / Hold / Closed)
   if (layout === 'board') {
     const collapsed = state.taskFilter.collapsedGroups;
     const cols = [
+      { key: 'fstate:active', label: 'To Do', stateKey: 'active' },
       { key: 'fstate:in_progress', label: 'In Progress', stateKey: 'in_progress' },
-      { key: 'fstate:open', label: 'Open', stateKey: 'open' },
-      { key: 'fstate:ideas', label: 'Ideas', stateKey: 'ideas' },
+      { key: 'fstate:planning', label: 'Ideas', stateKey: 'planning' },
+      { key: 'fstate:hold', label: 'Hold', stateKey: 'hold' },
       { key: 'fstate:closed', label: 'Closed', stateKey: 'closed' },
     ];
-    const populated = cols
-      .map((c) => ({ ...c, projects: statsList.filter((s) => s.stateKey === c.stateKey) }))
-      .filter((c) => c.projects.length > 0 || c.stateKey === 'open' || c.stateKey === 'closed');
+    const populated = cols.map((c) => ({ ...c, projects: statsList.filter((s) => s.stateKey === c.stateKey) }));
 
     return `
       <div class="task-board">
@@ -1405,36 +1622,40 @@ function renderProjectFoldersOuterHtml(items, layout) {
     `;
   }
 
-  // 3. TABLE LAYOUT: Structured multi-column project properties summary table
+  // 3. TABLE LAYOUT: Multi-column project summary table with double-click stacked sorting
   if (layout === 'table') {
+    const fStack = state.taskFilter.folderTableSortStack || [];
+    const sortedStats = sortWithStack(statsList, fStack, compareFoldersByCol);
+    const fLabels = { label: 'Project', state: 'State', progress: 'Progress', open: 'Open', done: 'Done', high: 'High', due: 'Next Due', tags: 'Top Tags' };
     return `
+      ${renderSortStatusStrip(fStack, fLabels, 'clearFolderSortBtn')}
       <div class="task-table-wrap">
         <table class="task-table">
           <thead>
             <tr>
-              <th>Project</th>
-              <th>State</th>
-              <th>Progress</th>
-              <th>Open</th>
-              <th>Done</th>
-              <th>High</th>
-              <th>Next Due</th>
-              <th>Top Tags</th>
+              ${renderSortableTh('label', 'Project', fStack, 'data-folder-sort-col')}
+              ${renderSortableTh('state', 'State', fStack, 'data-folder-sort-col')}
+              ${renderSortableTh('progress', 'Progress', fStack, 'data-folder-sort-col')}
+              ${renderSortableTh('open', 'Open', fStack, 'data-folder-sort-col')}
+              ${renderSortableTh('done', 'Done', fStack, 'data-folder-sort-col')}
+              ${renderSortableTh('high', 'High', fStack, 'data-folder-sort-col')}
+              ${renderSortableTh('due', 'Next Due', fStack, 'data-folder-sort-col')}
+              ${renderSortableTh('tags', 'Top Tags', fStack, 'data-folder-sort-col')}
               <th style="text-align:right;"></th>
             </tr>
           </thead>
           <tbody>
-            ${statsList
+            ${sortedStats
               .map(
                 (s) => `
               <tr class="folder-table-row" data-open-folder="${escapeHtml(s.label)}">
                 <td>
                   <span style="display:inline-flex;align-items:center;gap:8px;font-weight:620;color:var(--text-primary);">
-                    <span class="lang-dot" style="background:${s.color}"></span>
+                    <span class="lang-dot" style="background:${s.color}" title="Status: ${escapeHtml(s.stateLabel)}"></span>
                     <span>${escapeHtml(s.label)}</span>
                   </span>
                 </td>
-                <td><span class="badge state-${s.stateKey}">${escapeHtml(s.stateLabel)}</span></td>
+                <td><span class="badge ${s.badgeClass}">${escapeHtml(s.stateLabel)}</span></td>
                 <td>
                   <div class="proj-progress-wrap" style="min-width:120px;">
                     <div class="proj-progress-track"><div class="proj-progress-fill" style="width:${s.completionPct}%"></div></div>
@@ -1456,7 +1677,7 @@ function renderProjectFoldersOuterHtml(items, layout) {
     `;
   }
 
-  // 4. LIST LAYOUT: Compact single-row clickable project lines with inline state + progress
+  // 4. LIST LAYOUT: Compact single-row clickable project lines with status dot + progress
   return `
     <div class="folder-rows-list">
       ${statsList
@@ -1470,11 +1691,11 @@ function renderProjectFoldersOuterHtml(items, layout) {
           return `
           <button type="button" class="folder-row" data-open-folder="${escapeHtml(s.label)}">
             <div class="folder-row-left">
-              <span class="lang-dot" style="background:${s.color}"></span>
+              <span class="lang-dot" style="background:${s.color}" title="Status: ${escapeHtml(s.stateLabel)}"></span>
               <div>
                 <div class="folder-row-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <span>${escapeHtml(s.label)}</span>
-                  <span class="badge state-${s.stateKey}">${escapeHtml(s.stateLabel)}</span>
+                  <span class="badge ${s.badgeClass}">${escapeHtml(s.stateLabel)}</span>
                 </div>
                 <div class="folder-row-sub">${escapeHtml(subParts.join(' · '))}</div>
               </div>
@@ -1517,7 +1738,7 @@ function renderTasksListMarkup(filtered) {
               <span class="lang-dot" style="background:${pStats.color}"></span>
               <span>${escapeHtml(activeFolderProject)}</span>
             </span>
-            <span class="badge state-${pStats.stateKey}">${escapeHtml(pStats.stateLabel)}</span>
+            <span class="badge ${pStats.badgeClass}">${escapeHtml(pStats.stateLabel)}</span>
           </div>
           <div class="proj-progress-wrap" style="min-width:120px;">
             <div class="proj-progress-track"><div class="proj-progress-fill" style="width:${pStats.completionPct}%"></div></div>
@@ -1544,7 +1765,9 @@ function renderTasksListMarkup(filtered) {
           <button type="button" class="task-group-head" data-toggle-group="${escapeHtml(g.key)}" aria-expanded="${!isCollapsed}">
             <span class="task-group-head-left">
               <span class="group-chevron">▾</span>
+              ${g.statusMeta ? `<span class="lang-dot" style="background:${g.statusMeta.color}" title="Status: ${escapeHtml(g.statusMeta.label)}"></span>` : ''}
               <span>${escapeHtml(g.label)}</span>
+              ${g.statusMeta ? `<span class="badge ${g.statusMeta.badgeClass}" style="font-size:10px;padding:1px 6px;">${escapeHtml(g.statusMeta.label)}</span>` : ''}
             </span>
             <span class="group-count">${g.items.length}</span>
           </button>
@@ -1767,6 +1990,29 @@ function renderTasksView(container) {
     });
     listHost.querySelector('#backToFoldersBtn')?.addEventListener('click', () => {
       state.taskFilter.activeFolderProject = null;
+      refreshListOnly();
+    });
+    listHost.querySelectorAll('[data-sort-col]').forEach((th) => {
+      th.addEventListener('dblclick', () => {
+        state.taskFilter.tableSortStack = pushSortColumn(state.taskFilter.tableSortStack, th.dataset.sortCol);
+        refreshListOnly();
+      });
+    });
+    listHost.querySelector('#clearTaskSortBtn')?.addEventListener('click', () => {
+      state.taskFilter.tableSortStack = [];
+      refreshListOnly();
+    });
+    listHost.querySelectorAll('[data-folder-sort-col]').forEach((th) => {
+      th.addEventListener('dblclick', () => {
+        state.taskFilter.folderTableSortStack = pushSortColumn(
+          state.taskFilter.folderTableSortStack,
+          th.dataset.folderSortCol
+        );
+        refreshListOnly();
+      });
+    });
+    listHost.querySelector('#clearFolderSortBtn')?.addEventListener('click', () => {
+      state.taskFilter.folderTableSortStack = [];
       refreshListOnly();
     });
   };
@@ -2043,7 +2289,7 @@ function renderFullChatsView(container) {
               <div class="chat-item-title">${escapeHtml(c.title)}</div>
               <div class="chat-item-summary">${escapeHtml(c.summary || c.path)}</div>
               <div class="chat-item-meta">
-                <span class="badge">${escapeHtml(c.project || 'general')}</span>
+                <span class="badge"><span class="lang-dot" style="background:${getProjectStatusMeta(c.project).color};width:6px;height:6px;"></span>${escapeHtml(c.project || 'general')}</span>
                 <span class="badge">${escapeHtml(c.status || 'active')}</span>
                 <span>${escapeHtml(c.updated || '')}</span>
               </div>
@@ -2062,7 +2308,7 @@ function renderFullChatsView(container) {
             <div>
               <h2 style="font-size:16px;">${escapeHtml(selected.title)}</h2>
               <div class="task-meta">
-                <span class="badge badge-planning">${escapeHtml(selected.project || 'general')}</span>
+                <span class="badge ${getProjectStatusMeta(selected.project).badgeClass}"><span class="lang-dot" style="background:${getProjectStatusMeta(selected.project).color};width:6px;height:6px;"></span>${escapeHtml(selected.project || 'general')}</span>
                 <span class="badge">${escapeHtml(selected.status || 'active')}</span>
                 <span class="muted-chip">${escapeHtml(selected.path)}</span>
                 ${(selected.tags || []).map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}
@@ -2203,7 +2449,7 @@ function renderRightChatsPanel() {
         <button class="chat-item ${selected && selected.id === c.id ? 'active' : ''}" data-rp-chat="${escapeHtml(c.id)}">
           <div class="chat-item-title">${escapeHtml(c.title)}</div>
           <div class="chat-item-meta">
-            <span>${escapeHtml(c.project || 'general')}</span>
+            <span style="display:inline-flex;align-items:center;gap:5px;"><span class="lang-dot" style="background:${getProjectStatusMeta(c.project).color};width:6px;height:6px;"></span>${escapeHtml(c.project || 'general')}</span>
             <span>·</span>
             <span>${escapeHtml(c.updated || '')}</span>
           </div>
@@ -2332,10 +2578,11 @@ function openTaskModal(existing) {
       <div class="form-field">
         <label>Status</label>
         <select class="glass-select" name="status">
-          <option value="idea" ${t.status === 'idea' ? 'selected' : ''}>Idea</option>
-          <option value="todo" ${t.status === 'todo' ? 'selected' : ''}>To Do</option>
+          <option value="todo" ${t.status === 'todo' || !t.status ? 'selected' : ''}>To Do</option>
           <option value="in_progress" ${t.status === 'in_progress' ? 'selected' : ''}>In Progress</option>
-          <option value="done" ${t.status === 'done' ? 'selected' : ''}>Done</option>
+          <option value="idea" ${t.status === 'idea' ? 'selected' : ''}>Ideas</option>
+          <option value="hold" ${t.status === 'hold' || t.onHold ? 'selected' : ''}>Hold</option>
+          <option value="done" ${t.done || t.status === 'done' || t.status === 'closed' ? 'selected' : ''}>Closed</option>
         </select>
       </div>
       <div class="form-field">
@@ -2403,8 +2650,8 @@ function openTaskModal(existing) {
       priority: fd.get('priority'),
       dateKey: String(fd.get('dateKey') || '') || null,
       dueHour,
-      done: status === 'done',
-      onHold: false,
+      done: status === 'done' || status === 'closed',
+      onHold: status === 'hold',
       url: String(fd.get('url') || '').trim(),
       createdAt: isEdit ? t.createdAt || now : now,
       updatedAt: now,
@@ -2541,10 +2788,12 @@ function openProjectModal(existing) {
       <div class="form-field">
         <label>Status</label>
         <select class="glass-select" name="status">
-          <option value="active" ${p.status === 'active' ? 'selected' : ''}>Active</option>
-          <option value="planning" ${p.status === 'planning' ? 'selected' : ''}>Planning</option>
-          <option value="paused" ${p.status === 'paused' ? 'selected' : ''}>Paused</option>
-          <option value="archived" ${p.status === 'archived' ? 'selected' : ''}>Archived</option>
+          <option value="auto" ${(p.rawStatus || 'auto') === 'auto' ? 'selected' : ''}>Auto (from tasks)</option>
+          <option value="active" ${p.rawStatus === 'active' || p.status === 'active' && !p.rawStatus ? 'selected' : ''}>Active (To Do)</option>
+          <option value="in_progress" ${p.rawStatus === 'in_progress' ? 'selected' : ''}>In Progress</option>
+          <option value="planning" ${p.rawStatus === 'planning' ? 'selected' : ''}>Planning (Ideas)</option>
+          <option value="hold" ${p.rawStatus === 'hold' || p.rawStatus === 'paused' ? 'selected' : ''}>Hold</option>
+          <option value="closed" ${p.rawStatus === 'closed' || p.rawStatus === 'archived' ? 'selected' : ''}>Closed</option>
         </select>
       </div>
       <div class="form-field">
