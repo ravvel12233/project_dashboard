@@ -75,7 +75,14 @@ const state = {
   selectedChatId: null,
   rightPanelSearch: '',
   projectFilter: { query: '', status: 'all', layout: 'grid' },
-  taskFilter: { query: '', tab: 'active', groupBy: 'none', projectMenuOpen: false, projectSearch: '' },
+  taskFilter: {
+    query: '',
+    status: 'active', // 'active' | 'overdue' | 'done' | 'all'
+    type: 'all', // 'all' | 'task' | 'idea'
+    groupBy: 'none',
+    openMenu: null, // 'status' | 'type' | 'project' | null
+    projectSearch: '',
+  },
   chatFilter: { query: '', status: 'all' },
   tapdeckSession: loadTapDeckSession(),
   tapdeckSnapshot: null,
@@ -766,7 +773,7 @@ function renderHomeView(container) {
       const target = el.dataset.jump;
       if (target === 'settings') openSettingsModal();
       else if (target === 'tasks-sched') {
-        state.taskFilter.tab = 'scheduled';
+        state.taskFilter.status = 'active';
         setView('tasks');
       } else {
         setView(target);
@@ -1068,12 +1075,15 @@ function getFilteredSortedTasks() {
     if (state.scopeProjectId && String(t.projectId || '').toLowerCase() !== state.scopeProjectId.toLowerCase()) {
       return false;
     }
-    if (f.tab === 'active' && t.done) return false;
-    if (f.tab === 'tasks' && (t.done || t.kind === 'idea')) return false;
-    if (f.tab === 'ideas' && (t.done || t.kind !== 'idea')) return false;
-    if (f.tab === 'scheduled' && (t.done || !t.dateKey)) return false;
-    if (f.tab === 'overdue' && !isOverdue(t)) return false;
-    if (f.tab === 'done' && !t.done) return false;
+    // Status bubble filter: active | overdue | done | all
+    if (f.status === 'active' && t.done) return false;
+    if (f.status === 'overdue' && !isOverdue(t)) return false;
+    if (f.status === 'done' && !t.done) return false;
+
+    // Type bubble filter: all | task | idea
+    if (f.type === 'task' && t.kind === 'idea') return false;
+    if (f.type === 'idea' && t.kind !== 'idea') return false;
+
     if (q) {
       const dueStr = formatDue(t);
       const hay = `${t.title} ${dueStr} ${t.dateKey || ''} ${t.projectId || ''} ${(t.tags || []).join(' ')}`.toLowerCase();
@@ -1115,26 +1125,70 @@ function renderTasksView(container) {
     (p) => !projectSearchLower || p.name.toLowerCase().includes(projectSearchLower)
   );
 
-  const restTabs = [
-    ['tasks', 'Tasks'],
-    ['ideas', 'Ideas'],
-    ['scheduled', 'Scheduled'],
-    ['overdue', 'Overdue'],
-    ['done', 'Done'],
-    ['all', 'All'],
+  const statusOptions = [
+    ['active', 'Active', all.filter((t) => !t.done).length],
+    ['overdue', 'Overdue', all.filter(isOverdue).length],
+    ['done', 'Done', all.filter((t) => t.done).length],
+    ['all', 'All', all.length],
   ];
+  const statusLabels = { active: 'Active', overdue: 'Overdue', done: 'Done', all: 'All' };
+
+  const typeOptions = [
+    ['all', 'All (Tasks & Ideas)', all.length],
+    ['task', 'Tasks', all.filter((t) => t.kind !== 'idea').length],
+    ['idea', 'Ideas', all.filter((t) => t.kind === 'idea').length],
+  ];
+  const typeLabels = { all: 'Tasks & Ideas', task: 'Tasks', idea: 'Ideas' };
 
   container.innerHTML = `
     <div class="toolbar-row">
       <div class="pill-tabs" style="align-items:center;">
-        <button class="pill-tab ${f.tab === 'active' ? 'active' : ''}" data-t-tab="active">Active</button>
+        <!-- Bubble 1: Status (Active, Overdue, Done, All) -->
+        <div class="filter-dropdown" data-dd="status">
+          <button type="button" class="pill-tab ${f.status !== 'all' ? 'active' : ''}" id="statusDropdownBtn">
+            Status: ${escapeHtml(statusLabels[f.status] || 'Active')} ▾
+          </button>
+          <div class="filter-dropdown-menu ${f.openMenu === 'status' ? '' : 'hidden'}" id="statusDropdownMenu" style="width:196px;">
+            <div class="filter-dropdown-list">
+              ${statusOptions
+                .map(
+                  ([val, label, cnt]) => `
+                <button type="button" class="filter-dropdown-item ${f.status === val ? 'active' : ''}" data-pick-status="${val}">
+                  <span>${label}</span>
+                  <span class="muted-chip">${cnt}</span>
+                </button>`
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>
 
-        <!-- Searchable Projects Filter Bubble -->
-        <div class="filter-dropdown" id="projectFilterDropdown">
+        <!-- Bubble 2: Type (Tasks, Ideas, All) -->
+        <div class="filter-dropdown" data-dd="type">
+          <button type="button" class="pill-tab ${f.type !== 'all' ? 'active' : ''}" id="typeDropdownBtn">
+            ${escapeHtml(typeLabels[f.type] || 'Tasks & Ideas')} ▾
+          </button>
+          <div class="filter-dropdown-menu ${f.openMenu === 'type' ? '' : 'hidden'}" id="typeDropdownMenu" style="width:206px;">
+            <div class="filter-dropdown-list">
+              ${typeOptions
+                .map(
+                  ([val, label, cnt]) => `
+                <button type="button" class="filter-dropdown-item ${f.type === val ? 'active' : ''}" data-pick-type="${val}">
+                  <span>${label}</span>
+                  <span class="muted-chip">${cnt}</span>
+                </button>`
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>
+
+        <!-- Bubble 3: Searchable Projects Dropdown -->
+        <div class="filter-dropdown" data-dd="project" id="projectFilterDropdown">
           <button type="button" class="pill-tab ${state.scopeProjectId ? 'active' : ''}" id="projectDropdownBtn">
             ${state.scopeProjectId ? `Project: ${escapeHtml(state.scopeProjectId)} ▾` : 'Projects ▾'}
           </button>
-          <div class="filter-dropdown-menu ${f.projectMenuOpen ? '' : 'hidden'}" id="projectDropdownMenu">
+          <div class="filter-dropdown-menu ${f.openMenu === 'project' ? '' : 'hidden'}" id="projectDropdownMenu">
             <input type="search" class="glass-input" id="projectDropdownSearch" placeholder="Search projects..." value="${escapeHtml(
               f.projectSearch || ''
             )}" />
@@ -1159,13 +1213,6 @@ function renderTasksView(container) {
             </div>
           </div>
         </div>
-
-        ${restTabs
-          .map(
-            ([id, label]) =>
-              `<button class="pill-tab ${f.tab === id ? 'active' : ''}" data-t-tab="${id}">${label}</button>`
-          )
-          .join('')}
       </div>
 
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
@@ -1200,9 +1247,45 @@ function renderTasksView(container) {
     bindTaskRowEvents(listHost);
   };
 
-  container.querySelectorAll('[data-t-tab]').forEach((btn) => {
+  const toggleMenu = (name) => {
+    state.taskFilter.openMenu = state.taskFilter.openMenu === name ? null : name;
+    for (const key of ['status', 'type', 'project']) {
+      container.querySelector(`#${key}DropdownMenu`)?.classList.toggle('hidden', state.taskFilter.openMenu !== key);
+    }
+    if (state.taskFilter.openMenu === 'project') {
+      setTimeout(() => container.querySelector('#projectDropdownSearch')?.focus(), 10);
+    }
+  };
+
+  container.querySelector('#statusDropdownBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleMenu('status');
+  });
+  container.querySelector('#typeDropdownBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleMenu('type');
+  });
+  container.querySelector('#projectDropdownBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleMenu('project');
+  });
+
+  container.querySelectorAll('.filter-dropdown-menu').forEach((menu) => {
+    menu.addEventListener('click', (e) => e.stopPropagation());
+  });
+
+  container.querySelectorAll('[data-pick-status]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.taskFilter.tab = btn.dataset.tTab;
+      state.taskFilter.status = btn.dataset.pickStatus;
+      state.taskFilter.openMenu = null;
+      renderTasksView(container);
+    });
+  });
+
+  container.querySelectorAll('[data-pick-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.taskFilter.type = btn.dataset.pickType;
+      state.taskFilter.openMenu = null;
       renderTasksView(container);
     });
   });
@@ -1218,23 +1301,8 @@ function renderTasksView(container) {
     refreshListOnly();
   });
 
-  // Project searchable dropdown bindings
-  const dropdownBtn = container.querySelector('#projectDropdownBtn');
-  const dropdownMenu = container.querySelector('#projectDropdownMenu');
-  const dropdownSearch = container.querySelector('#projectDropdownSearch');
-
-  dropdownBtn?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    state.taskFilter.projectMenuOpen = !state.taskFilter.projectMenuOpen;
-    dropdownMenu.classList.toggle('hidden', !state.taskFilter.projectMenuOpen);
-    if (state.taskFilter.projectMenuOpen) {
-      setTimeout(() => dropdownSearch?.focus(), 10);
-    }
-  });
-
-  dropdownMenu?.addEventListener('click', (e) => e.stopPropagation());
-
-  dropdownSearch?.addEventListener('input', (e) => {
+  // Project dropdown live search
+  container.querySelector('#projectDropdownSearch')?.addEventListener('input', (e) => {
     state.taskFilter.projectSearch = e.target.value;
     const listEl = container.querySelector('#projectDropdownList');
     const q = e.target.value.trim().toLowerCase();
@@ -1265,7 +1333,7 @@ function renderTasksView(container) {
     container.querySelectorAll('[data-pick-project]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.scopeProjectId = btn.dataset.pickProject;
-        state.taskFilter.projectMenuOpen = false;
+        state.taskFilter.openMenu = null;
         state.taskFilter.projectSearch = '';
         renderAll();
       });
@@ -2830,12 +2898,14 @@ function wireGlobalEvents() {
     if (e.target.id === 'modalOverlay') closeModal();
   });
 
-  window.addEventListener('click', () => {
-    if (state.taskFilter.projectMenuOpen) {
-      state.taskFilter.projectMenuOpen = false;
-      document.getElementById('projectDropdownMenu')?.classList.add('hidden');
+  const closeTaskDropdowns = () => {
+    if (state.taskFilter.openMenu) {
+      state.taskFilter.openMenu = null;
+      document.querySelectorAll('.filter-dropdown-menu').forEach((m) => m.classList.add('hidden'));
     }
-  });
+  };
+
+  window.addEventListener('click', closeTaskDropdowns);
 
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -2844,10 +2914,7 @@ function wireGlobalEvents() {
     } else if (e.key === 'Escape') {
       closeModal();
       closeMobileSidebar();
-      if (state.taskFilter.projectMenuOpen) {
-        state.taskFilter.projectMenuOpen = false;
-        document.getElementById('projectDropdownMenu')?.classList.add('hidden');
-      }
+      closeTaskDropdowns();
       if (window.innerWidth < 1280 && state.ui.rightPanelOpen) {
         saveUiPrefs({ rightPanelOpen: false });
         applyThemeAndShell();
