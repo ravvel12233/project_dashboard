@@ -4122,13 +4122,13 @@ function openQuickCaptureModal({ mode = 'task', existing = null } = {}) {
 
       <!-- TapDeck-Style Top Segmented Mode Switcher -->
       <div class="qc-seg-track" role="tablist" aria-label="Capture type">
-        <button type="button" role="tab" aria-selected="${activeMode === 'task'}" class="qc-seg-btn ${activeMode === 'task' ? 'active' : ''}" data-qc-mode="task">Task</button>
-        <button type="button" role="tab" aria-selected="${activeMode === 'idea'}" class="qc-seg-btn ${activeMode === 'idea' ? 'active' : ''}" data-qc-mode="idea">Idea</button>
         ${
           !isEdit
             ? `<button type="button" role="tab" aria-selected="${activeMode === 'project'}" class="qc-seg-btn ${activeMode === 'project' ? 'active' : ''}" data-qc-mode="project">Project</button>`
             : ''
         }
+        <button type="button" role="tab" aria-selected="${activeMode === 'task'}" class="qc-seg-btn ${activeMode === 'task' ? 'active' : ''}" data-qc-mode="task">Task</button>
+        <button type="button" role="tab" aria-selected="${activeMode === 'idea'}" class="qc-seg-btn ${activeMode === 'idea' ? 'active' : ''}" data-qc-mode="idea">Idea</button>
       </div>
 
       ${
