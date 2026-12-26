@@ -1,0 +1,20 @@
+{
+  "name": "Project Dashboard — Work Hub",
+  "short_name": "Work Hub",
+  "description": "100% GitHub-powered work hub for projects, work tasks & reminders, and AI code conversations.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#060913",
+  "theme_color": "#060913",
+  "categories": ["productivity", "developer"],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#060913" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Work Hub" />
+  <title>Project Dashboard — Work Hub</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Ambient Homepage-style Frosted Glass Backdrop -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <div class="app-shell" id="appShell">
+    <!-- Left Collapsible Sidebar (Circle Home layout) -->
+    <aside class="sidebar glass-surface" id="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-top">
+        <button class="workspace-btn" id="workspaceHomeBtn" title="Project Dashboard — Work Hub">
+          <span class="workspace-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="3" width="7" height="18" rx="2"></rect>
+              <rect x="13" y="3" width="8" height="8" rx="2"></rect>
+              <rect x="13" y="14" width="8" height="7" rx="2"></rect>
+            </svg>
+          </span>
+          <span class="workspace-meta sidebar-label">
+            <strong>Work Hub</strong>
+            <small id="sidebarRepoLabel">ravvel12233</small>
+          </span>
+        </button>
+        <button class="icon-btn sidebar-collapse-btn" id="toggleSidebarBtn" title="Collapse sidebar ([)" aria-label="Collapse sidebar">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+            <line x1="9" y1="3" x2="9" y2="21"></line>
+          </svg>
+        </button>
+      </div>
+
+      <button class="cmd-trigger" id="openCmdBtn" title="Command Palette (Ctrl+K)">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="20" y1="20" x2="16.65" y2="16.65"></line>
+        </svg>
+        <span class="sidebar-label">Search &amp; jump...</span>
+        <kbd class="sidebar-label">Ctrl K</kbd>
+      </button>
+
+      <nav class="nav-group" aria-label="Workspace sections">
+        <button class="nav-item active" data-view="home">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M3 10.5L12 3l9 7.5"></path>
+            <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"></path>
+          </svg>
+          <span class="sidebar-label">Home</span>
+        </button>
+
+        <button class="nav-item" data-view="projects">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"></path>
+          </svg>
+          <span class="sidebar-label">Projects</span>
+          <span class="nav-badge sidebar-label" id="navProjectsCount">0</span>
+        </button>
+
+        <button class="nav-item" data-view="tasks">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9">
+            <rect x="3" y="4" width="18" height="17" rx="2"></rect>
+            <path d="M8 10h8M8 14h5M8 2v4M16 2v4"></path>
+          </svg>
+          <span class="sidebar-label">Tasks &amp; Reminders</span>
+          <span class="nav-badge sidebar-label" id="navTasksCount">0</span>
+        </button>
+
+        <button class="nav-item" data-view="chats">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span class="sidebar-label">Code Conversations</span>
+          <span class="nav-badge sidebar-label" id="navChatsCount">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section sidebar-label">
+        <div class="sidebar-section-title">Pinned Projects</div>
+        <div id="sidebarPinnedList" class="pinned-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="nav-item accent-soft" id="sidebarTapDeckBtn" title="Pull notes from TapDeck 'Project Dashboard' Space">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M12 3v12m0 0l-4-4m4 4l4-4"></path>
+            <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path>
+          </svg>
+          <span class="sidebar-label">Pull TapDeck Space</span>
+        </button>
+        <button class="nav-item" id="sidebarSettingsBtn" title="GitHub & TapDeck Bridge Settings">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span class="sidebar-label">Settings</span>
+          <span class="sync-dot" id="sidebarSyncDot" title="GitHub Sync Status"></span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+    <!-- Main Content Column -->
+    <div class="main-column">
+      <header class="topbar glass-surface">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-only" id="mobileMenuBtn" aria-label="Open menu">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+          </button>
+          <h1 class="topbar-title" id="topbarTitle">Home</h1>
+          <div id="activeProjectScopePill" class="scope-pill hidden"></div>
+        </div>
+
+        <div class="topbar-actions">
+          <button class="sync-pill" id="syncStatusPill" title="GitHub Sync Settings">
+            <span class="status-led" id="topbarSyncLed"></span>
+            <span id="topbarSyncText">Read-Only</span>
+          </button>
+          <button class="btn btn-primary btn-sm" id="globalNewTaskBtn">
+            <span>+ Task</span>
+          </button>
+          <button class="icon-btn" id="refreshAllBtn" title="Refresh live GitHub data">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"></path>
+              <polyline points="21 3 21 8 16 8"></polyline>
+            </svg>
+          </button>
+          <button class="icon-btn" id="themeToggleBtn" title="Toggle Dark / Light frosted glass">
+            <svg id="themeIcon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+          <button class="btn btn-ghost btn-sm desktop-chats-toggle" id="toggleRightPanelBtn" title="Toggle AI Chats Side Panel">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+              <line x1="15" y1="3" x2="15" y2="21"></line>
+            </svg>
+            <span>AI Chats</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace-body">
+        <main class="view-container" id="mainView" tabindex="-1">
+          <!-- Dynamically rendered by app.js -->
+        </main>
+
+        <!-- Right Collapsible AI Chats Panel (Circle Preview Pane) -->
+        <aside class="right-panel glass-surface" id="rightChatsPanel" aria-label="AI Chats Side Panel">
+          <div class="right-panel-header">
+            <div class="rp-title-wrap">
+              <strong>AI Chats</strong>
+              <span class="muted-chip" id="rightChatsCount">0</span>
+            </div>
+            <div class="rp-actions">
+              <button class="btn btn-ghost btn-xs" id="rightNewChatBtn">+ Chat</button>
+              <button class="icon-btn btn-xs" id="closeRightPanelBtn" title="Close AI Chats Panel" aria-label="Close AI Chats Panel">✕</button>
+            </div>
+          </div>
+          <div class="rp-search-wrap">
+            <input type="search" id="rightChatSearch" class="glass-input" placeholder="Filter conversations..." />
+          </div>
+          <div class="rp-body" id="rightChatsBody"></div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile Bottom Navigation Bar -->
+  <nav class="mobile-bottom-nav glass-surface" aria-label="Mobile navigation">
+    <button class="mb-item active" data-view="home">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M3 10.5L12 3l9 7.5"></path>
+        <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"></path>
+      </svg>
+      <span>Home</span>
+    </button>
+    <button class="mb-item" data-view="projects">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"></path>
+      </svg>
+      <span>Projects</span>
+    </button>
+    <button class="mb-item" data-view="tasks">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+        <rect x="3" y="4" width="18" height="17" rx="2"></rect>
+        <path d="M8 10h8M8 14h5"></path>
+      </svg>
+      <span>Tasks</span>
+    </button>
+    <button class="mb-item" data-view="chats">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+      </svg>
+      <span>Chats</span>
+    </button>
+  </nav>
+
+  <!-- Modal Host -->
+  <div class="modal-overlay hidden" id="modalOverlay" role="dialog" aria-modal="true">
+    <div class="modal-card glass-surface" id="modalCard"></div>
+  </div>
+
+  <!-- Toast Host -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

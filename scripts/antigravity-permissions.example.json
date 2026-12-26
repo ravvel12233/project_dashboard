@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "deny": [
+      "read_file(/Users/רווה/.secrets)",
+      "write_file(/Users/רווה/.secrets)"
+    ],
+    "ask": [
+      "command(regex:.*git\\s+push.*)",
+      "command(regex:.*gh\\s+(api|repo|pr|issue).*)",
+      "mcp(github/push_files)",
+      "mcp(github/create_or_update_file)"
+    ]
+  }
+}

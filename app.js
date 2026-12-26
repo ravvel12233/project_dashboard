@@ -1,0 +1,2697 @@
+import {
+  dispatchGitHubWorkflow,
+  fetchGitHubRepos,
+  readRepoFile,
+  verifyGitHubConnection,
+  writeRepoFile,
+} from './modules/githubApi.js';
+import {
+  buildFrontmatter,
+  escapeHtml,
+  isRtlText,
+  parseFrontmatter,
+  renderMarkdown,
+} from './modules/markdown.js';
+import {
+  buildTapDeckActionsSnippet,
+  fetchTapDeckRecords,
+  filterItemsForTapDeckSpace,
+  pushItemToTapDeck,
+  refreshTapDeckSession,
+  sendTapDeckEmailOtp,
+  signInTapDeckPassword,
+  verifyTapDeckEmailOtp,
+} from './modules/tapdeckBridge.js';
+
+const STORAGE = {
+  SETTINGS: 'pd_settings_v1',
+  SESSION_PAT: 'pd_session_pat_v1',
+  LOCAL_DATA: 'pd_local_drafts_v1',
+  UI_PREFS: 'pd_ui_prefs_v1',
+  TD_SESSION: 'pd_tapdeck_session_v1',
+};
+
+const LANG_COLORS = {
+  TypeScript: '#3178c6',
+  JavaScript: '#f1e05a',
+  Python: '#3572a5',
+  HTML: '#e34c26',
+  CSS: '#563d7c',
+  Swift: '#f05138',
+  Kotlin: '#a97bff',
+  Shell: '#89e051',
+  PowerShell: '#012456',
+  Rust: '#dea584',
+  Go: '#00add8',
+};
+
+const DEFAULT_SETTINGS = {
+  owner: 'ravvel12233',
+  repo: 'project_dashboard',
+  branch: 'main',
+  githubUsername: 'ravvel12233',
+  tokenStorage: 'local', // 'local' | 'session'
+  token: '',
+  tapdeckSupabaseUrl: '',
+  tapdeckAnonKey: '',
+  tapdeckSpaceName: 'Project Dashboard',
+  runnerWebhookUrl: '',
+  defaultWorkflowFile: 'sync-chats-index.yml',
+};
+
+const state = {
+  settings: loadSettings(),
+  ui: loadUiPrefs(),
+  view: 'home', // 'home' | 'projects' | 'tasks' | 'chats'
+  scopeProjectId: '',
+  projectsDoc: { schemaVersion: 1, projects: [] },
+  liveRepos: [],
+  repoSyncSource: 'static',
+  rateRemaining: null,
+  tasksDoc: { schemaVersion: 1, items: [] },
+  chatsIndexDoc: { schemaVersion: 1, chats: [] },
+  chatBodies: {}, // path -> { raw, meta, body }
+  selectedChatId: null,
+  rightPanelSearch: '',
+  projectFilter: { query: '', status: 'all', layout: 'grid' },
+  taskFilter: { query: '', tab: 'active', priority: 'all', sort: 'smart' },
+  chatFilter: { query: '', status: 'all' },
+  tapdeckSession: loadTapDeckSession(),
+  tapdeckSnapshot: null,
+  syncStatus: 'readonly', // 'connected' | 'readonly' | 'saving' | 'error'
+  syncMessage: 'Read-Only',
+  hasUnsyncedLocalDrafts: false,
+};
+
+// ============================================================================
+// Persistence helpers
+// ============================================================================
+function loadSettings() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE.SETTINGS) || '{}');
+    const sessionPat = sessionStorage.getItem(STORAGE.SESSION_PAT) || '';
+    const merged = { ...DEFAULT_SETTINGS, ...saved };
+    if (merged.tokenStorage === 'session' && sessionPat) {
+      merged.token = sessionPat;
+    }
+    return merged;
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function saveSettings(next) {
+  state.settings = { ...state.settings, ...next };
+  const toPersist = { ...state.settings };
+  if (state.settings.tokenStorage === 'session') {
+    sessionStorage.setItem(STORAGE.SESSION_PAT, state.settings.token || '');
+    toPersist.token = '';
+  } else {
+    sessionStorage.removeItem(STORAGE.SESSION_PAT);
+  }
+  localStorage.setItem(STORAGE.SETTINGS, JSON.stringify(toPersist));
+}
+
+function loadUiPrefs() {
+  try {
+    return {
+      theme: 'dark',
+      sidebarCollapsed: false,
+      rightPanelOpen: window.innerWidth >= 1280,
+      ...JSON.parse(localStorage.getItem(STORAGE.UI_PREFS) || '{}'),
+    };
+  } catch {
+    return { theme: 'dark', sidebarCollapsed: false, rightPanelOpen: window.innerWidth >= 1280 };
+  }
+}
+
+function saveUiPrefs(patch) {
+  state.ui = { ...state.ui, ...patch };
+  localStorage.setItem(STORAGE.UI_PREFS, JSON.stringify(state.ui));
+}
+
+function loadTapDeckSession() {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE.TD_SESSION) || 'null');
+  } catch {
+    return null;
+  }
+}
+
+function saveTapDeckSession(sess) {
+  state.tapdeckSession = sess;
+  if (sess) localStorage.setItem(STORAGE.TD_SESSION, JSON.stringify(sess));
+  else localStorage.removeItem(STORAGE.TD_SESSION);
+}
+
+function loadLocalDrafts() {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE.LOCAL_DATA) || 'null');
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalDrafts() {
+  localStorage.setItem(
+    STORAGE.LOCAL_DATA,
+    JSON.stringify({
+      updatedAt: Date.now(),
+      projectsDoc: state.projectsDoc,
+      tasksDoc: state.tasksDoc,
+      chatsIndexDoc: state.chatsIndexDoc,
+      chatBodies: state.chatBodies,
+    })
+  );
+}
+
+// ============================================================================
+// Utilities & Data Merging
+// ============================================================================
+function todayKey() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatDue(item) {
+  if (!item.dateKey) return '';
+  const hourStr =
+    item.dueHour !== null && item.dueHour !== undefined && item.dueHour !== ''
+      ? ` ${String(Math.floor(Number(item.dueHour))).padStart(2, '0')}:${String(
+          Math.round((Number(item.dueHour) % 1) * 60)
+        ).padStart(2, '0')}`
+      : '';
+  return `${item.dateKey}${hourStr}`;
+}
+
+function isOverdue(item) {
+  if (item.done || !item.dateKey) return false;
+  return item.dateKey < todayKey();
+}
+
+function relativeTime(iso) {
+  if (!iso) return '';
+  const diff = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(diff) || diff < 0) return '';
+  const mins = Math.floor(diff / 60000);
+  if (mins < 60) return `${Math.max(1, mins)}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return `${days}d ago`;
+  return new Date(iso).toISOString().slice(0, 10);
+}
+
+function slugify(str) {
+  return (
+    String(str || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\u0590-\u05ff]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || `chat-${Date.now().toString(36)}`
+  );
+}
+
+function toast(msg, kind = 'ok') {
+  const stack = document.getElementById('toastStack');
+  if (!stack) return;
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  stack.appendChild(el);
+  setTimeout(() => el.remove(), 3600);
+}
+
+function getMergedProjects() {
+  const byId = new Map();
+
+  // Start with live GitHub repos
+  for (const r of state.liveRepos) {
+    const id = r.name;
+    byId.set(id.toLowerCase(), {
+      id,
+      name: r.name,
+      title: r.name,
+      repo: r.fullName,
+      htmlUrl: r.htmlUrl,
+      liveUrl: r.homepage || '',
+      language: r.language || '',
+      stars: r.stars || 0,
+      openIssues: r.openIssues || 0,
+      private: r.private,
+      defaultBranch: r.defaultBranch || 'main',
+      pushedAt: r.pushedAt || '',
+      status: r.archived ? 'archived' : 'active',
+      pinned: false,
+      notes: r.description || '',
+      tags: r.topics || [],
+      isLiveGitHub: true,
+    });
+  }
+
+  // Merge curated overrides from data/projects.json
+  for (const p of state.projectsDoc.projects || []) {
+    const key = (p.id || p.name || '').toLowerCase();
+    const existing = byId.get(key);
+    const repoSlug = p.repo || existing?.repo || `${state.settings.githubUsername || state.settings.owner}/${p.name || p.id}`;
+    byId.set(key, {
+      ...(existing || {}),
+      ...p,
+      id: p.id || existing?.id || p.name,
+      name: p.name || existing?.name || p.id,
+      title: p.title || existing?.title || p.name || p.id,
+      repo: repoSlug,
+      htmlUrl: existing?.htmlUrl || (repoSlug.includes('/') ? `https://github.com/${repoSlug}` : ''),
+      liveUrl: p.liveUrl || existing?.liveUrl || '',
+      language: existing?.language || p.language || '',
+      notes: p.notes || existing?.notes || '',
+      tags: Array.from(new Set([...(p.tags || []), ...(existing?.tags || [])])),
+      status: p.status || existing?.status || 'active',
+      pinned: Boolean(p.pinned),
+      isLiveGitHub: Boolean(existing?.isLiveGitHub),
+    });
+  }
+
+  const list = Array.from(byId.values());
+  list.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const ta = a.pushedAt ? new Date(a.pushedAt).getTime() : 0;
+    const tb = b.pushedAt ? new Date(b.pushedAt).getTime() : 0;
+    if (ta !== tb) return tb - ta;
+    return a.title.localeCompare(b.title);
+  });
+  return list;
+}
+
+function getOpenTaskCountForProject(projectId) {
+  return (state.tasksDoc.items || []).filter(
+    (t) => !t.done && String(t.projectId || '').toLowerCase() === String(projectId || '').toLowerCase()
+  ).length;
+}
+
+// ============================================================================
+// Data Loading & Committing (100% GitHub-Powered + Local Preview Fallback)
+// ============================================================================
+async function loadAllData(forceRefreshRepos = false) {
+  const { owner, repo, branch, token, githubUsername } = state.settings;
+  const preferStatic = !token;
+
+  try {
+    const [projRes, taskRes, chatIdxRes] = await Promise.all([
+      readRepoFile({ owner, repo, branch, path: 'data/projects.json', token, preferStatic }),
+      readRepoFile({ owner, repo, branch, path: 'data/tasks.json', token, preferStatic }),
+      readRepoFile({ owner, repo, branch, path: 'data/chats/index.json', token, preferStatic }),
+    ]);
+
+    state.projectsDoc = JSON.parse(projRes.content);
+    state.tasksDoc = JSON.parse(taskRes.content);
+    state.chatsIndexDoc = JSON.parse(chatIdxRes.content);
+
+    // If working locally without a token and local drafts exist, overlay them cleanly
+    const drafts = loadLocalDrafts();
+    if (!token && drafts) {
+      if (drafts.projectsDoc) state.projectsDoc = drafts.projectsDoc;
+      if (drafts.tasksDoc) state.tasksDoc = drafts.tasksDoc;
+      if (drafts.chatsIndexDoc) state.chatsIndexDoc = drafts.chatsIndexDoc;
+      if (drafts.chatBodies) state.chatBodies = { ...state.chatBodies, ...drafts.chatBodies };
+      state.hasUnsyncedLocalDrafts = true;
+    } else {
+      state.hasUnsyncedLocalDrafts = false;
+    }
+
+    if (!state.selectedChatId && (state.chatsIndexDoc.chats || []).length > 0) {
+      state.selectedChatId = state.chatsIndexDoc.chats[0].id;
+    }
+
+    if (token) {
+      state.syncStatus = 'connected';
+      state.syncMessage = `${owner}/${repo}`;
+    } else {
+      state.syncStatus = 'readonly';
+      state.syncMessage = state.hasUnsyncedLocalDrafts ? 'Local Drafts' : 'GitHub Static';
+    }
+  } catch (err) {
+    state.syncStatus = 'error';
+    state.syncMessage = 'Load Error';
+    toast(`Data load issue: ${err.message}`, 'err');
+  }
+
+  // Fetch live GitHub repos (non-blocking failure)
+  try {
+    const uname = githubUsername || state.projectsDoc.githubUsername || owner;
+    const { repos, source, rateRemaining } = await fetchGitHubRepos({
+      username: uname,
+      token,
+      forceRefresh: forceRefreshRepos,
+    });
+    state.liveRepos = repos;
+    state.repoSyncSource = source;
+    state.rateRemaining = rateRemaining;
+  } catch (err) {
+    state.repoSyncSource = 'curated-only';
+    console.warn('GitHub repo refresh skipped:', err.message);
+  }
+
+  if (state.selectedChatId) {
+    await ensureChatLoaded(state.selectedChatId);
+  }
+
+  renderAll();
+}
+
+async function ensureChatLoaded(chatId) {
+  const entry = (state.chatsIndexDoc.chats || []).find((c) => c.id === chatId);
+  if (!entry || state.chatBodies[entry.path]) return;
+  try {
+    const { owner, repo, branch, token } = state.settings;
+    const res = await readRepoFile({
+      owner,
+      repo,
+      branch,
+      path: entry.path,
+      token,
+      preferStatic: !token,
+    });
+    const parsed = parseFrontmatter(res.content);
+    state.chatBodies[entry.path] = { raw: res.content, ...parsed };
+  } catch (err) {
+    state.chatBodies[entry.path] = {
+      raw: '',
+      meta: {},
+      body: `_Unable to load ${entry.path}: ${err.message}_`,
+    };
+  }
+}
+
+async function persistDataFile(path, contentString, commitMessage) {
+  const { owner, repo, branch, token } = state.settings;
+  if (token) {
+    state.syncStatus = 'saving';
+    state.syncMessage = 'Syncing...';
+    updateSyncIndicators();
+    try {
+      await writeRepoFile({
+        owner,
+        repo,
+        branch,
+        path,
+        content: contentString,
+        message: commitMessage,
+        token,
+      });
+      state.syncStatus = 'connected';
+      state.syncMessage = `${owner}/${repo}`;
+      state.hasUnsyncedLocalDrafts = false;
+      localStorage.removeItem(STORAGE.LOCAL_DATA);
+      updateSyncIndicators();
+      toast(`Committed ${path} to GitHub`, 'ok');
+      return true;
+    } catch (err) {
+      state.syncStatus = 'error';
+      state.syncMessage = 'Sync Failed';
+      updateSyncIndicators();
+      toast(`GitHub save failed: ${err.message}`, 'err');
+      return false;
+    }
+  } else {
+    saveLocalDrafts();
+    state.hasUnsyncedLocalDrafts = true;
+    state.syncStatus = 'readonly';
+    state.syncMessage = 'Local Drafts';
+    updateSyncIndicators();
+    toast('Saved locally (add GitHub PAT in Settings to commit live)', 'ok');
+    return true;
+  }
+}
+
+async function saveTasks(commitMessage = 'Update work tasks via Project Dashboard') {
+  state.tasksDoc.updatedAt = Date.now();
+  return persistDataFile('data/tasks.json', JSON.stringify(state.tasksDoc, null, 2) + '\n', commitMessage);
+}
+
+async function saveProjects(commitMessage = 'Update projects metadata via Project Dashboard') {
+  state.projectsDoc.updatedAt = Date.now();
+  return persistDataFile('data/projects.json', JSON.stringify(state.projectsDoc, null, 2) + '\n', commitMessage);
+}
+
+async function saveChatFile(entry, markdownBody, isNew = false) {
+  const fullContent =
+    buildFrontmatter({
+      id: entry.id,
+      type: 'ai_chat',
+      title: entry.title,
+      project: entry.project,
+      status: entry.status || 'active',
+      tags: entry.tags || [],
+      updated: entry.updated || todayKey(),
+      summary: entry.summary || '',
+    }) +
+    '\n' +
+    markdownBody.trim() +
+    '\n';
+
+  state.chatBodies[entry.path] = {
+    raw: fullContent,
+    meta: entry,
+    body: markdownBody.trim(),
+  };
+
+  const existingIdx = (state.chatsIndexDoc.chats || []).findIndex((c) => c.id === entry.id);
+  if (existingIdx >= 0) {
+    state.chatsIndexDoc.chats[existingIdx] = entry;
+  } else {
+    state.chatsIndexDoc.chats = [entry, ...(state.chatsIndexDoc.chats || [])];
+  }
+  state.chatsIndexDoc.updatedAt = Date.now();
+
+  const okMd = await persistDataFile(
+    entry.path,
+    fullContent,
+    `${isNew ? 'Add' : 'Update'} AI chat: ${entry.title}`
+  );
+  if (okMd) {
+    await persistDataFile(
+      'data/chats/index.json',
+      JSON.stringify(state.chatsIndexDoc, null, 2) + '\n',
+      `Index AI chat: ${entry.title}`
+    );
+  }
+}
+
+// ============================================================================
+// Shell, Theme & Navigation Rendering
+// ============================================================================
+function applyThemeAndShell() {
+  document.documentElement.setAttribute('data-theme', state.ui.theme || 'dark');
+  const shell = document.getElementById('appShell');
+  shell.classList.toggle('sidebar-collapsed', Boolean(state.ui.sidebarCollapsed));
+
+  const rightPanel = document.getElementById('rightChatsPanel');
+  const shouldShowRight = state.ui.rightPanelOpen && state.view !== 'chats';
+  rightPanel.classList.toggle('closed', !shouldShowRight);
+
+  const label = document.getElementById('sidebarRepoLabel');
+  if (label) label.textContent = state.settings.githubUsername || state.settings.owner || 'github';
+}
+
+function updateSyncIndicators() {
+  const dot = document.getElementById('sidebarSyncDot');
+  const led = document.getElementById('topbarSyncLed');
+  const txt = document.getElementById('topbarSyncText');
+  for (const el of [dot, led]) {
+    if (!el) continue;
+    el.classList.remove('connected', 'error');
+    if (state.syncStatus === 'connected') el.classList.add('connected');
+    else if (state.syncStatus === 'error') el.classList.add('error');
+  }
+  if (txt) txt.textContent = state.syncMessage;
+}
+
+function renderSidebarAndChrome() {
+  const projects = getMergedProjects();
+  const openTasks = (state.tasksDoc.items || []).filter((t) => !t.done);
+  const chats = state.chatsIndexDoc.chats || [];
+
+  document.getElementById('navProjectsCount').textContent = projects.length;
+  document.getElementById('navTasksCount').textContent = openTasks.length;
+  document.getElementById('navChatsCount').textContent = chats.length;
+  document.getElementById('rightChatsCount').textContent = chats.length;
+
+  // Highlight active nav item (desktop + mobile)
+  document.querySelectorAll('[data-view]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.view === state.view);
+  });
+
+  // Topbar title
+  const titles = {
+    home: 'Home',
+    projects: 'Projects',
+    tasks: 'Tasks & Reminders',
+    chats: 'Code Conversations',
+  };
+  document.getElementById('topbarTitle').textContent = titles[state.view] || 'Work Hub';
+
+  // Active project scope pill
+  const scopePill = document.getElementById('activeProjectScopePill');
+  if (state.scopeProjectId) {
+    scopePill.classList.remove('hidden');
+    scopePill.innerHTML = `<span>Project: <strong>${escapeHtml(state.scopeProjectId)}</strong></span><button id="clearScopeBtn" title="Clear project filter">✕</button>`;
+    scopePill.querySelector('#clearScopeBtn').addEventListener('click', () => {
+      state.scopeProjectId = '';
+      renderAll();
+    });
+  } else {
+    scopePill.classList.add('hidden');
+    scopePill.innerHTML = '';
+  }
+
+  // Pinned projects in sidebar
+  const pinnedList = document.getElementById('sidebarPinnedList');
+  const pinned = projects.filter((p) => p.pinned).slice(0, 8);
+  const shown = pinned.length ? pinned : projects.slice(0, 5);
+  pinnedList.innerHTML = shown
+    .map((p) => {
+      const color = LANG_COLORS[p.language] || '#38bdf8';
+      const active = state.scopeProjectId.toLowerCase() === p.id.toLowerCase();
+      const openCount = getOpenTaskCountForProject(p.id);
+      return `<button class="pinned-item ${active ? 'active' : ''}" data-pin-project="${escapeHtml(p.id)}">
+        <span class="lang-dot" style="background:${color}"></span>
+        <span class="p-name">${escapeHtml(p.name)}</span>
+        ${openCount ? `<span class="p-count">${openCount}</span>` : ''}
+      </button>`;
+    })
+    .join('');
+
+  pinnedList.querySelectorAll('[data-pin-project]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pid = btn.dataset.pinProject;
+      state.scopeProjectId = state.scopeProjectId === pid ? '' : pid;
+      closeMobileSidebar();
+      renderAll();
+    });
+  });
+
+  applyThemeAndShell();
+  updateSyncIndicators();
+}
+
+function renderAll() {
+  renderSidebarAndChrome();
+  const main = document.getElementById('mainView');
+  if (state.view === 'home') renderHomeView(main);
+  else if (state.view === 'projects') renderProjectsView(main);
+  else if (state.view === 'tasks') renderTasksView(main);
+  else if (state.view === 'chats') renderFullChatsView(main);
+  renderRightChatsPanel();
+}
+
+// ============================================================================
+// View 1: Circle Home Overview + Homepage Frosted-Glass Stat Strips
+// ============================================================================
+function renderHomeView(container) {
+  const projects = getMergedProjects();
+  const allItems = (state.tasksDoc.items || []).filter(
+    (t) => !state.scopeProjectId || String(t.projectId || '').toLowerCase() === state.scopeProjectId.toLowerCase()
+  );
+  const openItems = allItems.filter((t) => !t.done);
+  const highCount = openItems.filter((t) => t.priority === 'high').length;
+  const scheduled = openItems.filter((t) => t.dateKey || t.kind === 'reminder');
+  const overdueCount = openItems.filter(isOverdue).length;
+  const chats = (state.chatsIndexDoc.chats || []).filter(
+    (c) => !state.scopeProjectId || String(c.project || '').toLowerCase() === state.scopeProjectId.toLowerCase()
+  );
+
+  const pinnedProjects = projects.filter((p) => p.pinned).slice(0, 6);
+  const displayProjects = pinnedProjects.length ? pinnedProjects : projects.slice(0, 4);
+
+  const upNext = [...openItems]
+    .sort((a, b) => {
+      const oa = isOverdue(a) ? 0 : 1;
+      const ob = isOverdue(b) ? 0 : 1;
+      if (oa !== ob) return oa - ob;
+      const pw = { high: 0, medium: 1, low: 2, none: 3 };
+      if ((pw[a.priority] ?? 3) !== (pw[b.priority] ?? 3)) return (pw[a.priority] ?? 3) - (pw[b.priority] ?? 3);
+      return (a.dateKey || '9999').localeCompare(b.dateKey || '9999');
+    })
+    .slice(0, 7);
+
+  container.innerHTML = `
+    <!-- Homepage-Style Compact Live GitHub Stat Strip -->
+    <section class="stat-strip" aria-label="Workspace metrics">
+      <div class="glass-card interactive stat-tile" data-jump="projects">
+        <span class="stat-label">Projects <span>↗</span></span>
+        <span class="stat-value">${projects.length}</span>
+        <span class="stat-sub">${state.liveRepos.length ? `${state.liveRepos.length} live from GitHub` : 'Curated · connect PAT for private'}</span>
+      </div>
+      <div class="glass-card interactive stat-tile" data-jump="tasks">
+        <span class="stat-label">Open Work <span>↗</span></span>
+        <span class="stat-value">${openItems.length}</span>
+        <span class="stat-sub">${highCount} high priority · ${openItems.filter((i) => i.kind === 'idea').length} ideas</span>
+      </div>
+      <div class="glass-card interactive stat-tile" data-jump="tasks-rem">
+        <span class="stat-label">Reminders <span>⏰</span></span>
+        <span class="stat-value">${scheduled.length}</span>
+        <span class="stat-sub">${overdueCount ? `${overdueCount} overdue` : 'All caught up'}</span>
+      </div>
+      <div class="glass-card interactive stat-tile" data-jump="chats">
+        <span class="stat-label">Code Chats <span>💬</span></span>
+        <span class="stat-value">${chats.length}</span>
+        <span class="stat-sub">Markdown on GitHub</span>
+      </div>
+      <div class="glass-card interactive stat-tile" data-jump="settings">
+        <span class="stat-label">GitHub Hub <span>⚡</span></span>
+        <span class="stat-value" style="font-size:16px;padding-top:4px;">${state.settings.token ? 'Live R/W' : 'Read-Only'}</span>
+        <span class="stat-sub">${state.rateRemaining ? `API quota: ${state.rateRemaining} left` : 'Tap to connect PAT / TapDeck'}</span>
+      </div>
+    </section>
+
+    <!-- Main 2-Column Home Grid -->
+    <div class="home-grid">
+      <section class="glass-card panel-section">
+        <div class="section-head">
+          <h2>Pinned &amp; Active Projects</h2>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-ghost btn-xs" id="homeAddProjectBtn">+ Project</button>
+            <button class="btn btn-ghost btn-xs" data-jump="projects">All (${projects.length}) →</button>
+          </div>
+        </div>
+        <div class="projects-grid compact">
+          ${displayProjects.map((p) => renderProjectCardHtml(p, true)).join('') || '<div class="empty-state">No projects yet.</div>'}
+        </div>
+      </section>
+
+      <section class="glass-card panel-section">
+        <div class="section-head">
+          <h2>Up Next · Work Tasks &amp; Reminders</h2>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-ghost btn-xs" id="homePullTapDeckBtn">Pull TapDeck</button>
+            <button class="btn btn-ghost btn-xs" data-jump="tasks">All (${openItems.length}) →</button>
+          </div>
+        </div>
+        <form class="quick-add-row" id="homeQuickAddForm">
+          <input type="text" class="glass-input" id="homeQuickTitle" placeholder="Quick add work task, reminder, or idea..." required />
+          <select class="glass-select" id="homeQuickKind" aria-label="Type">
+            <option value="task">Task</option>
+            <option value="reminder">Reminder</option>
+            <option value="idea">Idea</option>
+          </select>
+          <button type="submit" class="btn btn-primary btn-sm">Add</button>
+        </form>
+        <div class="task-list" id="homeTaskList">
+          ${upNext.map(renderTaskRowHtml).join('') || '<div class="empty-state">All work items complete! Add one above or pull from TapDeck Space.</div>'}
+        </div>
+      </section>
+    </div>
+
+    <!-- Recent Code Conversations Strip -->
+    <section class="glass-card panel-section">
+      <div class="section-head">
+        <h2>Recent Code Conversations &amp; Plans</h2>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-ghost btn-xs" id="homeNewChatBtn">+ New Conversation</button>
+          <button class="btn btn-ghost btn-xs" data-jump="chats">Open Workspace →</button>
+        </div>
+      </div>
+      <div class="projects-grid compact">
+        ${
+          chats
+            .slice(0, 4)
+            .map(
+              (c) => `
+          <button class="chat-item" data-open-chat="${escapeHtml(c.id)}">
+            <div class="chat-item-title">${escapeHtml(c.title)}</div>
+            <div class="chat-item-summary">${escapeHtml(c.summary || c.path)}</div>
+            <div class="chat-item-meta">
+              <span class="badge">${escapeHtml(c.project || 'general')}</span>
+              <span class="badge">${escapeHtml(c.status || 'active')}</span>
+              <span>${escapeHtml(c.updated || '')}</span>
+            </div>
+          </button>`
+            )
+            .join('') || '<div class="empty-state">No Markdown conversations yet in data/chats/.</div>'
+        }
+      </div>
+    </section>
+  `;
+
+  // Bind Home events
+  container.querySelectorAll('[data-jump]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const target = el.dataset.jump;
+      if (target === 'settings') openSettingsModal();
+      else if (target === 'tasks-rem') {
+        state.taskFilter.tab = 'reminders';
+        setView('tasks');
+      } else {
+        setView(target);
+      }
+    });
+  });
+
+  container.querySelector('#homeAddProjectBtn')?.addEventListener('click', () => openProjectModal(null));
+  container.querySelector('#homePullTapDeckBtn')?.addEventListener('click', () => openTapDeckPullModal());
+  container.querySelector('#homeNewChatBtn')?.addEventListener('click', () => openChatEditorModal(null));
+
+  container.querySelector('#homeQuickAddForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = container.querySelector('#homeQuickTitle');
+    const kind = container.querySelector('#homeQuickKind').value;
+    const title = input.value.trim();
+    if (!title) return;
+    await createQuickTask({ title, kind, projectId: state.scopeProjectId || '' });
+    input.value = '';
+  });
+
+  bindProjectCardEvents(container);
+  bindTaskRowEvents(container);
+  container.querySelectorAll('[data-open-chat]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      state.selectedChatId = btn.dataset.openChat;
+      await ensureChatLoaded(state.selectedChatId);
+      if (window.innerWidth <= 820) {
+        setView('chats');
+      } else {
+        saveUiPrefs({ rightPanelOpen: true });
+        renderAll();
+      }
+    });
+  });
+}
+
+// ============================================================================
+// View 2: Projects
+// ============================================================================
+function renderProjectCardHtml(p, compact = false) {
+  const color = LANG_COLORS[p.language] || '#38bdf8';
+  const openTasks = getOpenTaskCountForProject(p.id);
+  const statusClass = `badge-${p.status || 'active'}`;
+  const isScoped = state.scopeProjectId.toLowerCase() === p.id.toLowerCase();
+
+  return `
+    <article class="glass-card interactive project-card">
+      <div class="project-card-top">
+        <div class="project-title-wrap">
+          <div class="project-name">
+            <span class="lang-dot" style="background:${color}"></span>
+            <span title="${escapeHtml(p.title)}">${escapeHtml(p.title)}</span>
+          </div>
+          <div class="project-repo-slug">${escapeHtml(p.repo)}${p.private ? ' · private' : ''}</div>
+        </div>
+        <span class="badge ${statusClass}">${escapeHtml(p.status || 'active')}</span>
+      </div>
+      <p class="project-desc">${escapeHtml(p.notes || 'No project summary yet.')}</p>
+      <div class="project-meta-strip">
+        ${p.language ? `<span>${escapeHtml(p.language)}</span>` : ''}
+        ${p.isLiveGitHub ? `<span>★ ${p.stars}</span>` : '<span>curated</span>'}
+        ${p.pushedAt ? `<span>${relativeTime(p.pushedAt)}</span>` : ''}
+        <span>${openTasks} open task${openTasks === 1 ? '' : 's'}</span>
+      </div>
+      <div class="project-actions-row">
+        <div style="display:flex;gap:4px;flex-wrap:wrap;">
+          <button class="btn btn-xs ${isScoped ? 'btn-primary' : 'btn-ghost'}" data-scope-project="${escapeHtml(p.id)}">
+            ${isScoped ? 'Scoped ✓' : 'Filter'}
+          </button>
+          ${p.htmlUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.htmlUrl)}" target="_blank" rel="noopener">GitHub ↗</a>` : ''}
+          ${p.liveUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(p.liveUrl)}" target="_blank" rel="noopener">Live ↗</a>` : ''}
+        </div>
+        ${
+          !compact
+            ? `<div style="display:flex;gap:4px;">
+                <button class="icon-btn btn-xs" data-pin-toggle="${escapeHtml(p.id)}" title="${p.pinned ? 'Unpin' : 'Pin'}">${p.pinned ? '★' : '☆'}</button>
+                <button class="icon-btn btn-xs" data-edit-project="${escapeHtml(p.id)}" title="Edit project notes">✎</button>
+              </div>`
+            : `<button class="icon-btn btn-xs" data-edit-project="${escapeHtml(p.id)}" title="Edit">✎</button>`
+        }
+      </div>
+    </article>
+  `;
+}
+
+function renderProjectsView(container) {
+  const allProjects = getMergedProjects();
+  const q = state.projectFilter.query.trim().toLowerCase();
+  const st = state.projectFilter.status;
+
+  const filtered = allProjects.filter((p) => {
+    if (st !== 'all' && (p.status || 'active') !== st) return false;
+    if (q) {
+      const hay = `${p.title} ${p.name} ${p.repo} ${p.notes} ${(p.tags || []).join(' ')} ${p.language}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  container.innerHTML = `
+    <div class="toolbar-row">
+      <div class="pill-tabs">
+        ${['all', 'active', 'planning', 'paused', 'archived']
+          .map(
+            (s) =>
+              `<button class="pill-tab ${st === s ? 'active' : ''}" data-p-status="${s}">${
+                s === 'all' ? `All (${allProjects.length})` : s[0].toUpperCase() + s.slice(1)
+              }</button>`
+          )
+          .join('')}
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <input type="search" id="projectSearchInput" class="glass-input" style="width:210px;" placeholder="Search repos..." value="${escapeHtml(
+          state.projectFilter.query
+        )}" />
+        <button class="btn btn-primary btn-sm" id="addProjectBtn">+ Add Project</button>
+      </div>
+    </div>
+    ${
+      !state.settings.token
+        ? `<div class="glass-card" style="padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <span style="font-size:12.5px;color:var(--text-secondary);">Showing curated + public repos. Connect a GitHub PAT in Settings to automatically list <strong>private repos</strong> (like <code>tapdeck-mobile</code>) and commit edits directly from phone.</span>
+            <button class="btn btn-sm" id="projConnectPatBtn">Connect GitHub</button>
+          </div>`
+        : ''
+    }
+    <div class="projects-grid">
+      ${filtered.map((p) => renderProjectCardHtml(p, false)).join('') || '<div class="empty-state">No projects match your filter.</div>'}
+    </div>
+  `;
+
+  container.querySelectorAll('[data-p-status]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.projectFilter.status = btn.dataset.pStatus;
+      renderProjectsView(container);
+    });
+  });
+
+  container.querySelector('#projectSearchInput')?.addEventListener('input', (e) => {
+    state.projectFilter.query = e.target.value;
+    renderProjectsView(container);
+  });
+
+  container.querySelector('#addProjectBtn')?.addEventListener('click', () => openProjectModal(null));
+  container.querySelector('#projConnectPatBtn')?.addEventListener('click', () => openSettingsModal('github'));
+  bindProjectCardEvents(container);
+}
+
+function bindProjectCardEvents(container) {
+  container.querySelectorAll('[data-scope-project]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.scopeProject;
+      state.scopeProjectId = state.scopeProjectId === id ? '' : id;
+      renderAll();
+    });
+  });
+
+  container.querySelectorAll('[data-edit-project]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = getMergedProjects().find((x) => x.id === btn.dataset.editProject);
+      if (p) openProjectModal(p);
+    });
+  });
+
+  container.querySelectorAll('[data-pin-toggle]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.pinToggle;
+      const merged = getMergedProjects().find((x) => x.id === id);
+      if (!merged) return;
+      upsertProjectEntry({ ...merged, pinned: !merged.pinned });
+      await saveProjects(`${merged.pinned ? 'Unpin' : 'Pin'} project ${merged.name}`);
+      renderAll();
+    });
+  });
+}
+
+function upsertProjectEntry(projectObj) {
+  const clean = {
+    id: projectObj.id || projectObj.name,
+    name: projectObj.name,
+    title: projectObj.title || projectObj.name,
+    repo: projectObj.repo || `${state.settings.githubUsername || state.settings.owner}/${projectObj.name}`,
+    status: projectObj.status || 'active',
+    pinned: Boolean(projectObj.pinned),
+    category: projectObj.category || 'work',
+    language: projectObj.language || '',
+    liveUrl: projectObj.liveUrl || '',
+    notes: projectObj.notes || '',
+    tags: Array.isArray(projectObj.tags) ? projectObj.tags : [],
+  };
+  const list = state.projectsDoc.projects || [];
+  const idx = list.findIndex((p) => (p.id || p.name).toLowerCase() === clean.id.toLowerCase());
+  if (idx >= 0) list[idx] = clean;
+  else list.push(clean);
+  state.projectsDoc.projects = list;
+}
+
+// ============================================================================
+// View 3: Work Tasks, Reminders & Ideas
+// ============================================================================
+function renderTaskRowHtml(t) {
+  const rtl = isRtlText(t.title) ? ' dir="rtl"' : '';
+  const dueStr = formatDue(t);
+  const overdue = isOverdue(t);
+  const kindBadge =
+    t.kind === 'reminder'
+      ? '<span class="badge kind-reminder">Reminder</span>'
+      : t.kind === 'idea'
+      ? '<span class="badge kind-idea">Idea</span>'
+      : '';
+  const prioBadge =
+    t.priority && t.priority !== 'none'
+      ? `<span class="badge prio-${t.priority}">${escapeHtml(t.priority)}</span>`
+      : '';
+
+  return `
+    <div class="task-row ${t.done ? 'is-done' : ''}" data-task-id="${escapeHtml(t.id)}">
+      <button class="task-check ${t.done ? 'checked' : ''}" data-toggle-task="${escapeHtml(t.id)}" aria-label="Toggle done">
+        ${t.done ? '✓' : ''}
+      </button>
+      <div class="task-body" data-edit-task="${escapeHtml(t.id)}">
+        <div class="task-title"${rtl}>${escapeHtml(t.title)}</div>
+        <div class="task-meta">
+          ${kindBadge}
+          ${prioBadge}
+          ${t.projectId ? `<span class="badge">${escapeHtml(t.projectId)}</span>` : ''}
+          ${t.status && t.status !== 'todo' && !t.done ? `<span class="badge">${escapeHtml(t.status.replace('_', ' '))}</span>` : ''}
+          ${dueStr ? `<span class="task-due ${overdue ? 'overdue' : ''}">📅 ${escapeHtml(dueStr)}${overdue ? ' · overdue' : ''}</span>` : ''}
+          ${(t.tags || []).map((tag) => `<span class="muted-chip">#${escapeHtml(tag)}</span>`).join('')}
+        </div>
+      </div>
+      <div class="task-row-actions">
+        <button class="icon-btn btn-xs" data-push-td="${escapeHtml(t.id)}" title="Push item to TapDeck">↗</button>
+        <button class="icon-btn btn-xs" data-edit-task="${escapeHtml(t.id)}" title="Edit">✎</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderTasksView(container) {
+  const all = state.tasksDoc.items || [];
+  const f = state.taskFilter;
+  const q = f.query.trim().toLowerCase();
+
+  const filtered = all.filter((t) => {
+    if (state.scopeProjectId && String(t.projectId || '').toLowerCase() !== state.scopeProjectId.toLowerCase()) {
+      return false;
+    }
+    if (f.tab === 'active' && t.done) return false;
+    if (f.tab === 'tasks' && (t.done || t.kind !== 'task')) return false;
+    if (f.tab === 'reminders' && (t.done || (!t.dateKey && t.kind !== 'reminder'))) return false;
+    if (f.tab === 'ideas' && (t.done || t.kind !== 'idea')) return false;
+    if (f.tab === 'overdue' && !isOverdue(t)) return false;
+    if (f.tab === 'done' && !t.done) return false;
+    if (f.priority !== 'all' && (t.priority || 'none') !== f.priority) return false;
+    if (q) {
+      const hay = `${t.title} ${t.notes || ''} ${t.projectId || ''} ${(t.tags || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const pw = { high: 0, medium: 1, low: 2, none: 3 };
+  filtered.sort((a, b) => {
+    if (f.sort === 'date') return (a.dateKey || '9999').localeCompare(b.dateKey || '9999');
+    if (f.sort === 'updated') return (b.updatedAt || 0) - (a.updatedAt || 0);
+    // Smart: overdue -> priority -> due date -> newest
+    if (a.done !== b.done) return a.done ? 1 : -1;
+    const oa = isOverdue(a) ? 0 : 1;
+    const ob = isOverdue(b) ? 0 : 1;
+    if (oa !== ob) return oa - ob;
+    if ((pw[a.priority] ?? 3) !== (pw[b.priority] ?? 3)) return (pw[a.priority] ?? 3) - (pw[b.priority] ?? 3);
+    return (a.dateKey || '9999').localeCompare(b.dateKey || '9999');
+  });
+
+  const projects = getMergedProjects();
+  const tabs = [
+    ['active', 'Active'],
+    ['tasks', 'Tasks'],
+    ['reminders', 'Reminders'],
+    ['ideas', 'Ideas'],
+    ['overdue', 'Overdue'],
+    ['done', 'Done'],
+    ['all', 'All'],
+  ];
+
+  container.innerHTML = `
+    <div class="toolbar-row">
+      <div class="pill-tabs">
+        ${tabs
+          .map(
+            ([id, label]) =>
+              `<button class="pill-tab ${f.tab === id ? 'active' : ''}" data-t-tab="${id}">${label}</button>`
+          )
+          .join('')}
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn btn-sm" id="tasksBulkImportBtn">Bulk Import</button>
+        <button class="btn btn-sm" id="tasksPullTapDeckBtn">Pull TapDeck</button>
+        <button class="btn btn-primary btn-sm" id="tasksNewBtn">+ New Item</button>
+      </div>
+    </div>
+
+    <div class="glass-card panel-section" style="margin-bottom:14px;">
+      <form class="quick-add-row" id="tasksQuickForm">
+        <input type="text" class="glass-input" id="tasksQuickTitle" placeholder="Add work task, reminder, or idea..." required />
+        <select class="glass-select" id="tasksQuickKind">
+          <option value="task">Task</option>
+          <option value="reminder">Reminder</option>
+          <option value="idea">Idea</option>
+        </select>
+        <select class="glass-select" id="tasksQuickProject">
+          <option value="">No project</option>
+          ${projects
+            .map(
+              (p) =>
+                `<option value="${escapeHtml(p.id)}" ${
+                  state.scopeProjectId === p.id ? 'selected' : ''
+                }>${escapeHtml(p.name)}</option>`
+            )
+            .join('')}
+        </select>
+        <select class="glass-select" id="tasksQuickPrio">
+          <option value="medium">Med prio</option>
+          <option value="high">High prio</option>
+          <option value="low">Low prio</option>
+          <option value="none">No prio</option>
+        </select>
+        <button type="submit" class="btn btn-primary btn-sm">Add</button>
+      </form>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <input type="search" id="taskSearchInput" class="glass-input" style="flex:1;min-width:180px;" placeholder="Filter by title, tag, notes..." value="${escapeHtml(
+          f.query
+        )}" />
+        <select class="glass-select" id="taskPrioFilter" style="width:auto;">
+          <option value="all" ${f.priority === 'all' ? 'selected' : ''}>All priorities</option>
+          <option value="high" ${f.priority === 'high' ? 'selected' : ''}>High</option>
+          <option value="medium" ${f.priority === 'medium' ? 'selected' : ''}>Medium</option>
+          <option value="low" ${f.priority === 'low' ? 'selected' : ''}>Low</option>
+        </select>
+        <select class="glass-select" id="taskSortSelect" style="width:auto;">
+          <option value="smart" ${f.sort === 'smart' ? 'selected' : ''}>Sort: Smart</option>
+          <option value="date" ${f.sort === 'date' ? 'selected' : ''}>Sort: Due Date</option>
+          <option value="updated" ${f.sort === 'updated' ? 'selected' : ''}>Sort: Recently Updated</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="glass-card panel-section">
+      <div class="section-head">
+        <h2>Work Items (${filtered.length})</h2>
+        <button class="btn btn-ghost btn-xs" id="exportTasksJsonBtn">Export JSON</button>
+      </div>
+      <div class="task-list">
+        ${filtered.map(renderTaskRowHtml).join('') || '<div class="empty-state">No work tasks match these filters.</div>'}
+      </div>
+    </div>
+  `;
+
+  container.querySelectorAll('[data-t-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.taskFilter.tab = btn.dataset.tTab;
+      renderTasksView(container);
+    });
+  });
+
+  container.querySelector('#taskSearchInput')?.addEventListener('input', (e) => {
+    state.taskFilter.query = e.target.value;
+    renderTasksView(container);
+  });
+  container.querySelector('#taskPrioFilter')?.addEventListener('change', (e) => {
+    state.taskFilter.priority = e.target.value;
+    renderTasksView(container);
+  });
+  container.querySelector('#taskSortSelect')?.addEventListener('change', (e) => {
+    state.taskFilter.sort = e.target.value;
+    renderTasksView(container);
+  });
+
+  container.querySelector('#tasksNewBtn')?.addEventListener('click', () => openTaskModal(null));
+  container.querySelector('#tasksBulkImportBtn')?.addEventListener('click', () => openBulkImportModal());
+  container.querySelector('#tasksPullTapDeckBtn')?.addEventListener('click', () => openTapDeckPullModal());
+  container.querySelector('#exportTasksJsonBtn')?.addEventListener('click', () => {
+    downloadJson('tasks.json', state.tasksDoc);
+    toast('Downloaded tasks.json');
+  });
+
+  container.querySelector('#tasksQuickForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const titleEl = container.querySelector('#tasksQuickTitle');
+    const title = titleEl.value.trim();
+    if (!title) return;
+    await createQuickTask({
+      title,
+      kind: container.querySelector('#tasksQuickKind').value,
+      projectId: container.querySelector('#tasksQuickProject').value,
+      priority: container.querySelector('#tasksQuickPrio').value,
+    });
+    titleEl.value = '';
+  });
+
+  bindTaskRowEvents(container);
+}
+
+function bindTaskRowEvents(container) {
+  container.querySelectorAll('[data-toggle-task]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.toggleTask;
+      const item = (state.tasksDoc.items || []).find((x) => x.id === id);
+      if (!item) return;
+      item.done = !item.done;
+      item.status = item.done ? 'done' : item.kind === 'idea' ? 'idea' : 'todo';
+      item.updatedAt = Date.now();
+      renderAll();
+      await saveTasks(`${item.done ? 'Complete' : 'Reopen'} task: ${item.title}`);
+    });
+  });
+
+  container.querySelectorAll('[data-edit-task]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const item = (state.tasksDoc.items || []).find((x) => x.id === el.dataset.editTask);
+      if (item) openTaskModal(item);
+    });
+  });
+
+  container.querySelectorAll('[data-push-td]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const item = (state.tasksDoc.items || []).find((x) => x.id === btn.dataset.pushTd);
+      if (item) openPushToTapDeckModal(item);
+    });
+  });
+}
+
+async function createQuickTask({ title, kind = 'task', projectId = '', priority = 'medium', dateKey = null, dueHour = null, notes = '', tags = [] }) {
+  const now = Date.now();
+  const item = {
+    id: `rem_${todayKey().replace(/-/g, '')}_${now.toString(36).slice(-4)}`,
+    kind,
+    title,
+    notes,
+    projectId: projectId || '',
+    tags,
+    status: kind === 'idea' ? 'idea' : 'todo',
+    priority,
+    dateKey: dateKey || (kind === 'reminder' ? todayKey() : null),
+    dueHour: dueHour !== '' && dueHour !== null && dueHour !== undefined ? Number(dueHour) : null,
+    done: false,
+    onHold: false,
+    url: '',
+    createdAt: now,
+    updatedAt: now,
+  };
+  state.tasksDoc.items = [item, ...(state.tasksDoc.items || [])];
+  renderAll();
+  await saveTasks(`Add ${kind}: ${title}`);
+  return item;
+}
+
+// ============================================================================
+// View 4: Code Conversations Full Workspace (Step 6) + Right AI Chats Side Panel
+// ============================================================================
+function getFilteredChats(query, status = 'all') {
+  const q = String(query || '').trim().toLowerCase();
+  return (state.chatsIndexDoc.chats || []).filter((c) => {
+    if (state.scopeProjectId && String(c.project || '').toLowerCase() !== state.scopeProjectId.toLowerCase()) {
+      return false;
+    }
+    if (status !== 'all' && (c.status || 'active') !== status) return false;
+    if (q) {
+      const hay = `${c.title} ${c.summary || ''} ${c.project || ''} ${(c.tags || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function buildExecutionPromptForChat(chat, body) {
+  const proj = getMergedProjects().find((p) => p.id.toLowerCase() === String(chat.project || '').toLowerCase());
+  const openTasks = (state.tasksDoc.items || [])
+    .filter((t) => !t.done && (!chat.project || String(t.projectId || '').toLowerCase() === String(chat.project).toLowerCase()))
+    .slice(0, 8);
+
+  return [
+    `# Execute Plan / Code Conversation: ${chat.title}`,
+    proj ? `- **Project / Repo:** ${proj.repo} (${proj.htmlUrl || 'local'})` : `- **Project:** ${chat.project || 'general'}`,
+    `- **Status:** ${chat.status || 'plan'} · **Updated:** ${chat.updated || todayKey()}`,
+    openTasks.length ? `\n## Linked Open Work Tasks\n${openTasks.map((t) => `- [ ] [${t.priority}] ${t.title}`).join('\n')}` : '',
+    `\n## Conversation / Plan Content\n${body || ''}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function renderFullChatsView(container) {
+  const chats = getFilteredChats(state.chatFilter.query, state.chatFilter.status);
+  const selected = chats.find((c) => c.id === state.selectedChatId) || chats[0] || null;
+  if (selected && selected.id !== state.selectedChatId) {
+    state.selectedChatId = selected.id;
+  }
+  const loaded = selected ? state.chatBodies[selected.path] : null;
+  if (selected && !loaded) {
+    ensureChatLoaded(selected.id).then(() => {
+      if (state.view === 'chats') renderFullChatsView(container);
+    });
+  }
+
+  container.innerHTML = `
+    <div class="chats-workspace">
+      <section class="glass-card chats-list-pane">
+        <div class="section-head">
+          <h2>Conversations (${chats.length})</h2>
+          <button class="btn btn-primary btn-xs" id="fullNewChatBtn">+ New</button>
+        </div>
+        <input type="search" id="fullChatSearch" class="glass-input" placeholder="Search code conversations..." value="${escapeHtml(
+          state.chatFilter.query
+        )}" />
+        <div class="pill-tabs">
+          ${['all', 'plan', 'active', 'executed', 'draft']
+            .map(
+              (s) =>
+                `<button class="pill-tab ${state.chatFilter.status === s ? 'active' : ''}" data-c-status="${s}">${
+                  s[0].toUpperCase() + s.slice(1)
+                }</button>`
+            )
+            .join('')}
+        </div>
+        <div class="chats-scroll">
+          ${
+            chats
+              .map(
+                (c) => `
+            <button class="chat-item ${selected && selected.id === c.id ? 'active' : ''}" data-select-chat="${escapeHtml(c.id)}">
+              <div class="chat-item-title">${escapeHtml(c.title)}</div>
+              <div class="chat-item-summary">${escapeHtml(c.summary || c.path)}</div>
+              <div class="chat-item-meta">
+                <span class="badge">${escapeHtml(c.project || 'general')}</span>
+                <span class="badge">${escapeHtml(c.status || 'active')}</span>
+                <span>${escapeHtml(c.updated || '')}</span>
+              </div>
+            </button>`
+              )
+              .join('') || '<div class="empty-state">No conversations found.</div>'
+          }
+        </div>
+      </section>
+
+      <section class="glass-card chat-detail-pane">
+        ${
+          selected
+            ? `
+          <div class="section-head" style="flex-wrap:wrap;">
+            <div>
+              <h2 style="font-size:16px;">${escapeHtml(selected.title)}</h2>
+              <div class="task-meta">
+                <span class="badge badge-planning">${escapeHtml(selected.project || 'general')}</span>
+                <span class="badge">${escapeHtml(selected.status || 'active')}</span>
+                <span class="muted-chip">${escapeHtml(selected.path)}</span>
+                ${(selected.tags || []).map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-sm" id="editSelectedChatBtn">Edit Markdown</button>
+              <button class="btn btn-ghost btn-sm" id="extractChatTaskBtn">+ To Task</button>
+            </div>
+          </div>
+
+          <!-- Step 6: Execute Plan / Antigravity-Style Runner Strip -->
+          <div class="chat-exec-bar">
+            <strong style="font-size:12px;">Plan &amp; Execution:</strong>
+            <button class="btn btn-primary btn-xs" id="copyExecPromptBtn">Copy Antigravity Prompt</button>
+            <button class="btn btn-xs" id="dispatchWorkflowBtn">Run GitHub Workflow</button>
+            <button class="btn btn-xs" id="sendLocalRunnerBtn">Send to Local Runner</button>
+          </div>
+
+          <div class="md-content">
+            ${loaded ? renderMarkdown(loaded.body) : '<p style="color:var(--text-muted);">Loading conversation...</p>'}
+          </div>
+        `
+            : '<div class="empty-state">Select a conversation or create a new plan/chat.</div>'
+        }
+      </section>
+    </div>
+  `;
+
+  container.querySelector('#fullNewChatBtn')?.addEventListener('click', () => openChatEditorModal(null));
+  container.querySelector('#fullChatSearch')?.addEventListener('input', (e) => {
+    state.chatFilter.query = e.target.value;
+    renderFullChatsView(container);
+  });
+  container.querySelectorAll('[data-c-status]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.chatFilter.status = btn.dataset.cStatus;
+      renderFullChatsView(container);
+    });
+  });
+  container.querySelectorAll('[data-select-chat]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      state.selectedChatId = btn.dataset.selectChat;
+      await ensureChatLoaded(state.selectedChatId);
+      renderFullChatsView(container);
+    });
+  });
+
+  if (selected) {
+    container.querySelector('#editSelectedChatBtn')?.addEventListener('click', async () => {
+      await ensureChatLoaded(selected.id);
+      openChatEditorModal(selected);
+    });
+    container.querySelector('#extractChatTaskBtn')?.addEventListener('click', () => {
+      openTaskModal({
+        title: `Follow up: ${selected.title}`,
+        projectId: selected.project || '',
+        kind: 'task',
+        priority: 'medium',
+        notes: `Source chat: ${selected.path}`,
+      });
+    });
+    container.querySelector('#copyExecPromptBtn')?.addEventListener('click', async () => {
+      await ensureChatLoaded(selected.id);
+      const prompt = buildExecutionPromptForChat(selected, state.chatBodies[selected.path]?.body || '');
+      await navigator.clipboard.writeText(prompt);
+      toast('Copied Antigravity execution prompt to clipboard!');
+    });
+    container.querySelector('#dispatchWorkflowBtn')?.addEventListener('click', async () => {
+      const { owner, repo, branch, token, defaultWorkflowFile } = state.settings;
+      if (!token) {
+        toast('Add a GitHub PAT in Settings to dispatch workflows.', 'err');
+        openSettingsModal('automation');
+        return;
+      }
+      try {
+        await dispatchGitHubWorkflow({
+          owner,
+          repo,
+          workflowFile: defaultWorkflowFile || 'sync-chats-index.yml',
+          ref: branch || 'main',
+          token,
+        });
+        toast(`Dispatched workflow ${defaultWorkflowFile} on ${owner}/${repo}!`);
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+    container.querySelector('#sendLocalRunnerBtn')?.addEventListener('click', async () => {
+      const url = (state.settings.runnerWebhookUrl || '').trim();
+      if (!url) {
+        toast('Configure a Local Runner Webhook URL in Settings → Automation first.', 'err');
+        openSettingsModal('automation');
+        return;
+      }
+      await ensureChatLoaded(selected.id);
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat: selected,
+            prompt: buildExecutionPromptForChat(selected, state.chatBodies[selected.path]?.body || ''),
+          }),
+        });
+        if (!res.ok) throw new Error(`Runner HTTP ${res.status}`);
+        toast('Sent plan to Local Runner!');
+      } catch (err) {
+        toast(`Local runner error: ${err.message}`, 'err');
+      }
+    });
+  }
+}
+
+function renderRightChatsPanel() {
+  const panel = document.getElementById('rightChatsPanel');
+  if (panel.classList.contains('closed')) return;
+  const bodyEl = document.getElementById('rightChatsBody');
+  const chats = getFilteredChats(state.rightPanelSearch, 'all');
+  const selected = chats.find((c) => c.id === state.selectedChatId) || chats[0] || null;
+  const loaded = selected ? state.chatBodies[selected.path] : null;
+
+  if (selected && !loaded) {
+    ensureChatLoaded(selected.id).then(() => renderRightChatsPanel());
+  }
+
+  bodyEl.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:5px;">
+      ${
+        chats
+          .slice(0, 8)
+          .map(
+            (c) => `
+        <button class="chat-item ${selected && selected.id === c.id ? 'active' : ''}" data-rp-chat="${escapeHtml(c.id)}">
+          <div class="chat-item-title">${escapeHtml(c.title)}</div>
+          <div class="chat-item-meta">
+            <span>${escapeHtml(c.project || 'general')}</span>
+            <span>·</span>
+            <span>${escapeHtml(c.updated || '')}</span>
+          </div>
+        </button>`
+          )
+          .join('') || '<div class="empty-state">No chats match.</div>'
+      }
+    </div>
+    ${
+      selected
+        ? `
+      <div class="glass-card" style="padding:12px;margin-top:4px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;">
+          <strong style="font-size:12.5px;">Preview</strong>
+          <div style="display:flex;gap:4px;">
+            <button class="btn btn-ghost btn-xs" id="rpCopyPromptBtn">Copy Prompt</button>
+            <button class="btn btn-ghost btn-xs" id="rpOpenFullBtn">Full View ↗</button>
+          </div>
+        </div>
+        <div class="md-content" style="font-size:12.5px;">
+          ${loaded ? renderMarkdown(loaded.body) : '<p>Loading...</p>'}
+        </div>
+      </div>
+    `
+        : ''
+    }
+  `;
+
+  bodyEl.querySelectorAll('[data-rp-chat]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      state.selectedChatId = btn.dataset.rpChat;
+      await ensureChatLoaded(state.selectedChatId);
+      renderRightChatsPanel();
+    });
+  });
+
+  bodyEl.querySelector('#rpOpenFullBtn')?.addEventListener('click', () => setView('chats'));
+  bodyEl.querySelector('#rpCopyPromptBtn')?.addEventListener('click', async () => {
+    if (!selected) return;
+    await ensureChatLoaded(selected.id);
+    await navigator.clipboard.writeText(buildExecutionPromptForChat(selected, state.chatBodies[selected.path]?.body || ''));
+    toast('Copied prompt to clipboard!');
+  });
+}
+
+// ============================================================================
+// Modals (Task, Bulk Import, Project, Chat Editor, TapDeck Pull/Push, Settings, Cmd+K)
+// ============================================================================
+function bindModalCloseButtons(card) {
+  card.querySelectorAll('[data-close-modal]').forEach((el) => {
+    el.addEventListener('click', closeModal);
+  });
+}
+
+function openModal(html) {
+  const overlay = document.getElementById('modalOverlay');
+  const card = document.getElementById('modalCard');
+  card.innerHTML = html;
+  overlay.classList.remove('hidden');
+  bindModalCloseButtons(card);
+  return card;
+}
+
+function closeModal() {
+  document.getElementById('modalOverlay').classList.add('hidden');
+  document.getElementById('modalCard').innerHTML = '';
+}
+
+function openTaskModal(existing) {
+  const isEdit = Boolean(existing && existing.id);
+  const t = existing || {
+    kind: 'task',
+    title: '',
+    notes: '',
+    projectId: state.scopeProjectId || '',
+    tags: [],
+    status: 'todo',
+    priority: 'medium',
+    dateKey: '',
+    dueHour: null,
+    url: '',
+  };
+  const projects = getMergedProjects();
+  const timeVal =
+    t.dueHour !== null && t.dueHour !== undefined && t.dueHour !== ''
+      ? `${String(Math.floor(Number(t.dueHour))).padStart(2, '0')}:${String(
+          Math.round((Number(t.dueHour) % 1) * 60)
+        ).padStart(2, '0')}`
+      : '';
+
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>${isEdit ? 'Edit Work Item' : 'New Work Task / Reminder / Idea'}</h3>
+      <button class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <form id="taskModalForm" class="form-grid">
+      <div class="form-field full">
+        <label>Title</label>
+        <input type="text" class="glass-input" name="title" required value="${escapeHtml(t.title || '')}" placeholder="What needs to happen?" />
+      </div>
+      <div class="form-field">
+        <label>Type</label>
+        <select class="glass-select" name="kind">
+          <option value="task" ${t.kind === 'task' ? 'selected' : ''}>Task</option>
+          <option value="reminder" ${t.kind === 'reminder' ? 'selected' : ''}>Reminder</option>
+          <option value="idea" ${t.kind === 'idea' ? 'selected' : ''}>Idea</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Project</label>
+        <select class="glass-select" name="projectId">
+          <option value="">None / General</option>
+          ${projects
+            .map(
+              (p) =>
+                `<option value="${escapeHtml(p.id)}" ${
+                  String(t.projectId || '').toLowerCase() === p.id.toLowerCase() ? 'selected' : ''
+                }>${escapeHtml(p.name)}</option>`
+            )
+            .join('')}
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Status</label>
+        <select class="glass-select" name="status">
+          <option value="idea" ${t.status === 'idea' ? 'selected' : ''}>Idea</option>
+          <option value="todo" ${t.status === 'todo' ? 'selected' : ''}>To Do</option>
+          <option value="in_progress" ${t.status === 'in_progress' ? 'selected' : ''}>In Progress</option>
+          <option value="done" ${t.status === 'done' ? 'selected' : ''}>Done</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Priority</label>
+        <select class="glass-select" name="priority">
+          <option value="high" ${t.priority === 'high' ? 'selected' : ''}>High</option>
+          <option value="medium" ${t.priority === 'medium' ? 'selected' : ''}>Medium</option>
+          <option value="low" ${t.priority === 'low' ? 'selected' : ''}>Low</option>
+          <option value="none" ${t.priority === 'none' ? 'selected' : ''}>None</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Due Date</label>
+        <input type="date" class="glass-input" name="dateKey" value="${escapeHtml(t.dateKey || '')}" />
+      </div>
+      <div class="form-field">
+        <label>Time (optional)</label>
+        <input type="time" class="glass-input" name="dueTime" value="${escapeHtml(timeVal)}" />
+      </div>
+      <div class="form-field full">
+        <label>Tags (comma separated)</label>
+        <input type="text" class="glass-input" name="tags" value="${escapeHtml((t.tags || []).join(', '))}" placeholder="ui, bugfix, launch" />
+      </div>
+      <div class="form-field full">
+        <label>Reference URL (optional)</label>
+        <input type="url" class="glass-input" name="url" value="${escapeHtml(t.url || '')}" placeholder="https://github.com/..." />
+      </div>
+      <div class="form-field full">
+        <label>Notes</label>
+        <textarea class="glass-textarea" name="notes" placeholder="Context, steps, or acceptance notes...">${escapeHtml(t.notes || '')}</textarea>
+      </div>
+      <div class="modal-footer full" style="grid-column:1/-1;">
+        ${isEdit ? '<button type="button" class="btn btn-danger btn-sm" id="deleteTaskBtn" style="margin-right:auto;">Delete</button>' : ''}
+        ${isEdit ? '<button type="button" class="btn btn-sm" id="modalPushTapDeckBtn">Push to TapDeck</button>' : ''}
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm">Save</button>
+      </div>
+    </form>
+  `);
+
+  card.querySelector('#taskModalForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const dueTime = String(fd.get('dueTime') || '').trim();
+    let dueHour = null;
+    if (dueTime && dueTime.includes(':')) {
+      const [h, m] = dueTime.split(':').map(Number);
+      if (Number.isFinite(h)) dueHour = h + (Number.isFinite(m) ? m / 60 : 0);
+    }
+    const status = fd.get('status');
+    const tags = String(fd.get('tags') || '')
+      .split(',')
+      .map((s) => s.trim().replace(/^#/, ''))
+      .filter(Boolean);
+
+    const now = Date.now();
+    const record = {
+      id: isEdit ? t.id : `rem_${todayKey().replace(/-/g, '')}_${now.toString(36).slice(-4)}`,
+      kind: fd.get('kind'),
+      title: String(fd.get('title') || '').trim(),
+      notes: String(fd.get('notes') || '').trim(),
+      projectId: String(fd.get('projectId') || ''),
+      tags,
+      status,
+      priority: fd.get('priority'),
+      dateKey: String(fd.get('dateKey') || '') || null,
+      dueHour,
+      done: status === 'done',
+      onHold: false,
+      url: String(fd.get('url') || '').trim(),
+      createdAt: isEdit ? t.createdAt || now : now,
+      updatedAt: now,
+    };
+
+    if (isEdit) {
+      const idx = state.tasksDoc.items.findIndex((x) => x.id === t.id);
+      if (idx >= 0) state.tasksDoc.items[idx] = record;
+    } else {
+      state.tasksDoc.items = [record, ...(state.tasksDoc.items || [])];
+    }
+    closeModal();
+    renderAll();
+    await saveTasks(`${isEdit ? 'Update' : 'Add'} ${record.kind}: ${record.title}`);
+  });
+
+  card.querySelector('#deleteTaskBtn')?.addEventListener('click', async () => {
+    state.tasksDoc.items = state.tasksDoc.items.filter((x) => x.id !== t.id);
+    closeModal();
+    renderAll();
+    await saveTasks(`Delete task: ${t.title}`);
+  });
+
+  card.querySelector('#modalPushTapDeckBtn')?.addEventListener('click', () => {
+    openPushToTapDeckModal(t);
+  });
+}
+
+function openBulkImportModal() {
+  const projects = getMergedProjects();
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>Bulk Import Work Backlog</h3>
+      <button class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <p class="form-hint">Paste one item per line (plain lines or Markdown <code>- [ ]</code> checkboxes). Every line becomes a work item in <code>data/tasks.json</code>.</p>
+    <form id="bulkImportForm" class="form-grid">
+      <div class="form-field">
+        <label>Default Project</label>
+        <select class="glass-select" name="projectId">
+          <option value="">None / General</option>
+          ${projects.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Default Type</label>
+        <select class="glass-select" name="kind">
+          <option value="task">Task</option>
+          <option value="reminder">Reminder</option>
+          <option value="idea">Idea</option>
+        </select>
+      </div>
+      <div class="form-field full">
+        <label>Items (1 per line)</label>
+        <textarea class="glass-textarea mono" name="lines" placeholder="- [ ] Set up custom domain&#10;- [ ] Export AI chat summaries&#10;Research dashboard keyboard shortcuts"></textarea>
+      </div>
+      <div class="modal-footer full" style="grid-column:1/-1;">
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm">Import All</button>
+      </div>
+    </form>
+  `);
+
+  card.querySelector('#bulkImportForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const projectId = String(fd.get('projectId') || '');
+    const kind = String(fd.get('kind') || 'task');
+    const rawLines = String(fd.get('lines') || '')
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^\s*[-*•]\s*(\[[ xX]\]\s*)?/, '').trim())
+      .filter(Boolean);
+
+    if (!rawLines.length) {
+      toast('Paste at least one line to import.', 'err');
+      return;
+    }
+    const now = Date.now();
+    const newItems = rawLines.map((title, i) => ({
+      id: `rem_${todayKey().replace(/-/g, '')}_${(now + i).toString(36).slice(-4)}`,
+      kind,
+      title,
+      notes: '',
+      projectId,
+      tags: ['backlog-import'],
+      status: kind === 'idea' ? 'idea' : 'todo',
+      priority: 'medium',
+      dateKey: null,
+      dueHour: null,
+      done: false,
+      onHold: false,
+      url: '',
+      createdAt: now + i,
+      updatedAt: now + i,
+    }));
+    state.tasksDoc.items = [...newItems, ...(state.tasksDoc.items || [])];
+    closeModal();
+    renderAll();
+    await saveTasks(`Bulk import ${newItems.length} work items`);
+  });
+}
+
+function openProjectModal(existing) {
+  const p = existing || {
+    id: '',
+    name: '',
+    title: '',
+    repo: `${state.settings.githubUsername || state.settings.owner}/`,
+    status: 'active',
+    pinned: true,
+    language: 'TypeScript',
+    liveUrl: '',
+    notes: '',
+    tags: [],
+  };
+
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>${existing ? `Edit Project · ${escapeHtml(p.name)}` : 'Add Project Override'}</h3>
+      <button class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <form id="projectModalForm" class="form-grid">
+      <div class="form-field">
+        <label>Repo Name / ID</label>
+        <input type="text" class="glass-input" name="name" required value="${escapeHtml(p.name || '')}" ${existing ? 'readonly' : ''} placeholder="my-repo" />
+      </div>
+      <div class="form-field">
+        <label>Display Title</label>
+        <input type="text" class="glass-input" name="title" value="${escapeHtml(p.title || '')}" placeholder="Friendly display name" />
+      </div>
+      <div class="form-field">
+        <label>GitHub Repo (owner/name)</label>
+        <input type="text" class="glass-input" name="repo" value="${escapeHtml(p.repo || '')}" />
+      </div>
+      <div class="form-field">
+        <label>Status</label>
+        <select class="glass-select" name="status">
+          <option value="active" ${p.status === 'active' ? 'selected' : ''}>Active</option>
+          <option value="planning" ${p.status === 'planning' ? 'selected' : ''}>Planning</option>
+          <option value="paused" ${p.status === 'paused' ? 'selected' : ''}>Paused</option>
+          <option value="archived" ${p.status === 'archived' ? 'selected' : ''}>Archived</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Live Website URL</label>
+        <input type="url" class="glass-input" name="liveUrl" value="${escapeHtml(p.liveUrl || '')}" placeholder="https://..." />
+      </div>
+      <div class="form-field">
+        <label>Primary Language</label>
+        <input type="text" class="glass-input" name="language" value="${escapeHtml(p.language || '')}" placeholder="TypeScript" />
+      </div>
+      <div class="form-field full">
+        <label>Tags (comma separated)</label>
+        <input type="text" class="glass-input" name="tags" value="${escapeHtml((p.tags || []).join(', '))}" />
+      </div>
+      <div class="form-field full">
+        <label>Notes</label>
+        <textarea class="glass-textarea" name="notes">${escapeHtml(p.notes || '')}</textarea>
+      </div>
+      <div class="form-field full" style="flex-direction:row;align-items:center;gap:8px;">
+        <input type="checkbox" id="projPinnedChk" name="pinned" ${p.pinned ? 'checked' : ''} />
+        <label for="projPinnedChk" style="margin:0;">Pin to Home &amp; Sidebar</label>
+      </div>
+      <div class="modal-footer full" style="grid-column:1/-1;">
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm">Save Project</button>
+      </div>
+    </form>
+  `);
+
+  card.querySelector('#projectModalForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const name = String(fd.get('name') || '').trim();
+    upsertProjectEntry({
+      id: existing?.id || name,
+      name,
+      title: String(fd.get('title') || '').trim() || name,
+      repo: String(fd.get('repo') || '').trim(),
+      status: fd.get('status'),
+      liveUrl: String(fd.get('liveUrl') || '').trim(),
+      language: String(fd.get('language') || '').trim(),
+      notes: String(fd.get('notes') || '').trim(),
+      tags: String(fd.get('tags') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      pinned: Boolean(fd.get('pinned')),
+    });
+    closeModal();
+    renderAll();
+    await saveProjects(`Update project metadata: ${name}`);
+  });
+}
+
+function openChatEditorModal(existing) {
+  const isEdit = Boolean(existing);
+  const loadedBody = existing ? state.chatBodies[existing.path]?.body || '' : '';
+  const projects = getMergedProjects();
+  const c = existing || {
+    id: `chat_${todayKey().replace(/-/g, '')}_${Date.now().toString(36).slice(-4)}`,
+    title: '',
+    project: state.scopeProjectId || 'project_dashboard',
+    status: 'plan',
+    tags: [],
+    summary: '',
+    updated: todayKey(),
+  };
+
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>${isEdit ? 'Edit Code Conversation / Plan' : 'New Code Conversation / Plan'}</h3>
+      <button class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <form id="chatModalForm" class="form-grid">
+      <div class="form-field full">
+        <label>Conversation / Plan Title</label>
+        <input type="text" class="glass-input" name="title" required value="${escapeHtml(c.title || '')}" placeholder="e.g. Auth refactor plan" />
+      </div>
+      <div class="form-field">
+        <label>Project</label>
+        <select class="glass-select" name="project">
+          <option value="general">general</option>
+          ${projects
+            .map(
+              (p) =>
+                `<option value="${escapeHtml(p.id)}" ${
+                  String(c.project || '').toLowerCase() === p.id.toLowerCase() ? 'selected' : ''
+                }>${escapeHtml(p.name)}</option>`
+            )
+            .join('')}
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Status</label>
+        <select class="glass-select" name="status">
+          <option value="plan" ${c.status === 'plan' ? 'selected' : ''}>Plan</option>
+          <option value="active" ${c.status === 'active' ? 'selected' : ''}>Active</option>
+          <option value="executed" ${c.status === 'executed' ? 'selected' : ''}>Executed</option>
+          <option value="draft" ${c.status === 'draft' ? 'selected' : ''}>Draft</option>
+        </select>
+      </div>
+      <div class="form-field full">
+        <label>Tags (comma separated)</label>
+        <input type="text" class="glass-input" name="tags" value="${escapeHtml((c.tags || []).join(', '))}" placeholder="plan, antigravity, frontend" />
+      </div>
+      <div class="form-field full">
+        <label>Short Summary</label>
+        <input type="text" class="glass-input" name="summary" value="${escapeHtml(c.summary || '')}" placeholder="1-line summary shown in list" />
+      </div>
+      <div class="form-field full">
+        <label>Markdown Content</label>
+        <textarea class="glass-textarea mono" name="body" required placeholder="# Goal&#10;&#10;- [ ] Step 1&#10;- [ ] Step 2">${escapeHtml(loadedBody)}</textarea>
+      </div>
+      <div class="modal-footer full" style="grid-column:1/-1;">
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm">Save Markdown</button>
+      </div>
+    </form>
+  `);
+
+  card.querySelector('#chatModalForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const title = String(fd.get('title') || '').trim();
+    const path = isEdit ? existing.path : `data/chats/${todayKey()}-${slugify(title)}.md`;
+    const entry = {
+      id: c.id,
+      title,
+      project: String(fd.get('project') || 'general'),
+      status: String(fd.get('status') || 'plan'),
+      tags: String(fd.get('tags') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      updated: todayKey(),
+      summary: String(fd.get('summary') || '').trim() || String(fd.get('body') || '').slice(0, 120).replace(/\s+/g, ' '),
+      path,
+    };
+    closeModal();
+    state.selectedChatId = entry.id;
+    await saveChatFile(entry, String(fd.get('body') || ''), !isEdit);
+    renderAll();
+  });
+}
+
+// ============================================================================
+// Step 4: Zero-Code TapDeck ↔ Project Dashboard Bridge Modals (Supabase)
+// ============================================================================
+async function ensureValidTapDeckToken() {
+  const { tapdeckSupabaseUrl, tapdeckAnonKey } = state.settings;
+  let sess = state.tapdeckSession;
+  if (!sess?.accessToken) return null;
+  if (sess.expiresAt && Date.now() > sess.expiresAt - 60000 && sess.refreshToken) {
+    try {
+      sess = await refreshTapDeckSession({
+        url: tapdeckSupabaseUrl,
+        anonKey: tapdeckAnonKey,
+        refreshToken: sess.refreshToken,
+      });
+      saveTapDeckSession(sess);
+    } catch {
+      saveTapDeckSession(null);
+      return null;
+    }
+  }
+  return sess.accessToken;
+}
+
+async function openTapDeckPullModal() {
+  const { tapdeckSupabaseUrl, tapdeckAnonKey, tapdeckSpaceName } = state.settings;
+  const token = await ensureValidTapDeckToken();
+
+  if (!tapdeckSupabaseUrl || !tapdeckAnonKey || !token) {
+    const card = openModal(`
+      <div class="modal-header">
+        <h3>Pull Notes from TapDeck Space</h3>
+        <button class="icon-btn" data-close-modal>✕</button>
+      </div>
+      <p class="form-hint">Connect to your existing TapDeck Supabase database once in Settings — <strong>zero TapDeck code changes</strong> needed. Project Dashboard will read strictly from your <strong>${escapeHtml(
+        tapdeckSpaceName || 'Project Dashboard'
+      )}</strong> Space so you can checkbox-select work notes and push them to GitHub.</p>
+      <div class="modal-footer">
+        <button class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+        <button class="btn btn-primary btn-sm" id="goTdSettingsBtn">Open TapDeck Bridge Settings</button>
+      </div>
+    `);
+    card.querySelector('#goTdSettingsBtn').addEventListener('click', () => openSettingsModal('tapdeck'));
+    return;
+  }
+
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>Pull from TapDeck Space</h3>
+      <button class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <p class="form-hint">Loading synced Spaces &amp; Notes from your TapDeck Supabase DB...</p>
+  `);
+
+  try {
+    const snap = await fetchTapDeckRecords({
+      url: tapdeckSupabaseUrl,
+      anonKey: tapdeckAnonKey,
+      accessToken: token,
+      spaceName: tapdeckSpaceName || 'Project Dashboard',
+    });
+    state.tapdeckSnapshot = snap;
+    renderTapDeckPullSelector(card, snap, snap.matchedSpace?.id || snap.spaces[0]?.id || '', false);
+  } catch (err) {
+    card.innerHTML = `
+      <div class="modal-header">
+        <h3>TapDeck Pull Error</h3>
+        <button class="icon-btn" data-close-modal>✕</button>
+      </div>
+      <p class="form-hint" style="color:var(--rose);">${escapeHtml(err.message)}</p>
+      <div class="modal-footer">
+        <button class="btn btn-sm" id="retryTdSettingsBtn">Check TapDeck Settings</button>
+        <button class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+      </div>
+    `;
+    card.querySelector('[data-close-modal]')?.addEventListener('click', closeModal);
+    card.querySelector('#retryTdSettingsBtn')?.addEventListener('click', () => openSettingsModal('tapdeck'));
+  }
+}
+
+function renderTapDeckPullSelector(card, snap, selectedSpaceId, includeAllInbox) {
+  const items = filterItemsForTapDeckSpace(snap, selectedSpaceId, includeAllInbox);
+  const projects = getMergedProjects();
+
+  card.innerHTML = `
+    <div class="modal-header">
+      <h3>Pull from TapDeck Space (Zero TapDeck Edits)</h3>
+      <button class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <div class="form-grid">
+      <div class="form-field">
+        <label>TapDeck Space</label>
+        <select class="glass-select" id="tdSpaceSelect">
+          <option value="">All Spaces (show all)</option>
+          ${snap.spaces
+            .map(
+              (s) =>
+                `<option value="${escapeHtml(s.id)}" ${s.id === selectedSpaceId ? 'selected' : ''}>${escapeHtml(
+                  `${s.icon || '📁'} ${s.name}`
+                )}</option>`
+            )
+            .join('')}
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Import Into GitHub Project</label>
+        <select class="glass-select" id="tdTargetProject">
+          <option value="">General / Unassigned</option>
+          ${projects.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Import As</label>
+        <select class="glass-select" id="tdImportMode">
+          <option value="task">Work Task (data/tasks.json)</option>
+          <option value="idea">Work Idea (data/tasks.json)</option>
+          <option value="reminder">Work Reminder (data/tasks.json)</option>
+          <option value="chat">Markdown Note / Chat (data/chats/)</option>
+        </select>
+      </div>
+      <div class="form-field" style="justify-content:flex-end;">
+        <label style="display:flex;align-items:center;gap:7px;cursor:pointer;padding-top:18px;">
+          <input type="checkbox" id="tdIncludeInboxChk" ${includeAllInbox ? 'checked' : ''} />
+          Include untriaged Voice Inbox
+        </label>
+      </div>
+    </div>
+
+    <div class="task-list" style="max-height:290px;overflow-y:auto;">
+      ${
+        items
+          .map(
+            (it) => `
+        <label class="task-row" style="cursor:pointer;">
+          <input type="checkbox" class="td-pick-chk" value="${escapeHtml(it.key)}" style="margin-top:3px;" />
+          <div style="min-width:0;flex:1;">
+            <div class="task-title">${escapeHtml(it.title)}</div>
+            <div class="task-meta">
+              <span class="badge">${escapeHtml(it.sourceType)}</span>
+              ${it.body ? `<span style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(it.body.slice(0, 90))}</span>` : ''}
+            </div>
+          </div>
+        </label>`
+          )
+          .join('') ||
+        '<div class="empty-state">No notes or reminders in this TapDeck Space yet. Create a note in your TapDeck "Project Dashboard" Space and tap Refresh!</div>'
+      }
+    </div>
+
+    <div class="modal-footer">
+      <button class="btn btn-ghost btn-sm" id="tdSelectAllBtn" style="margin-right:auto;">Select All</button>
+      <button class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
+      <button class="btn btn-primary btn-sm" id="tdImportConfirmBtn">Push Selected to GitHub</button>
+    </div>
+  `;
+
+  bindModalCloseButtons(card);
+  card.querySelector('#tdSpaceSelect').addEventListener('change', (e) => {
+    renderTapDeckPullSelector(card, snap, e.target.value, includeAllInbox);
+  });
+  card.querySelector('#tdIncludeInboxChk').addEventListener('change', (e) => {
+    renderTapDeckPullSelector(card, snap, selectedSpaceId, e.target.checked);
+  });
+  card.querySelector('#tdSelectAllBtn').addEventListener('click', () => {
+    const boxes = card.querySelectorAll('.td-pick-chk');
+    const allChecked = Array.from(boxes).every((b) => b.checked);
+    boxes.forEach((b) => (b.checked = !allChecked));
+  });
+
+  card.querySelector('#tdImportConfirmBtn').addEventListener('click', async () => {
+    const keys = new Set(Array.from(card.querySelectorAll('.td-pick-chk:checked')).map((b) => b.value));
+    const chosen = items.filter((it) => keys.has(it.key));
+    if (!chosen.length) {
+      toast('Select at least one note or item to push.', 'err');
+      return;
+    }
+    const targetProject = card.querySelector('#tdTargetProject').value;
+    const mode = card.querySelector('#tdImportMode').value;
+    closeModal();
+
+    if (mode === 'chat') {
+      for (const it of chosen) {
+        const entry = {
+          id: `chat_${todayKey().replace(/-/g, '')}_${Date.now().toString(36).slice(-4)}`,
+          title: it.title,
+          project: targetProject || 'general',
+          status: 'draft',
+          tags: Array.from(new Set([...(it.tags || []), 'from-tapdeck'])),
+          updated: todayKey(),
+          summary: (it.body || it.title).slice(0, 120),
+          path: `data/chats/${todayKey()}-${slugify(it.title)}.md`,
+        };
+        await saveChatFile(entry, `# ${it.title}\n\n${it.body || ''}`, true);
+      }
+    } else {
+      const now = Date.now();
+      const imported = chosen.map((it, i) => ({
+        id: `rem_td_${(now + i).toString(36).slice(-6)}`,
+        kind: mode,
+        title: it.title,
+        notes: it.body || '',
+        projectId: targetProject || '',
+        tags: Array.from(new Set([...(it.tags || []), 'from-tapdeck'])),
+        status: mode === 'idea' ? 'idea' : 'todo',
+        priority: it.priority || 'medium',
+        dateKey: it.dateKey || null,
+        dueHour: it.dueHour ?? null,
+        done: false,
+        onHold: false,
+        url: it.url || '',
+        createdAt: now + i,
+        updatedAt: now + i,
+      }));
+      state.tasksDoc.items = [...imported, ...(state.tasksDoc.items || [])];
+      await saveTasks(`Pull ${imported.length} item(s) from TapDeck Space`);
+    }
+    renderAll();
+  });
+}
+
+async function openPushToTapDeckModal(item) {
+  const token = await ensureValidTapDeckToken();
+  const hasSupabase = Boolean(state.settings.tapdeckSupabaseUrl && state.settings.tapdeckAnonKey && token);
+  const snippet = buildTapDeckActionsSnippet(item, 'create_task');
+
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>Push to TapDeck (Zero TapDeck Code Changes)</h3>
+      <button class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <p class="form-hint">Item: <strong>${escapeHtml(item.title)}</strong></p>
+    ${
+      hasSupabase
+        ? `
+      <div class="form-grid">
+        <div class="form-field full">
+          <label>Send to TapDeck Cloud Sync As</label>
+          <select class="glass-select" id="pushTdKind">
+            <option value="reminder">TapDeck Reminder (syncs to phone Plan tab)</option>
+            <option value="note">TapDeck Note (syncs to Brain / Space)</option>
+          </select>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-primary btn-sm" id="pushTdDirectBtn">Push Directly via Supabase</button>
+        <button class="btn btn-sm" id="copyTdSnippetBtn">Copy tapdeck-actions JSON</button>
+      </div>
+    `
+        : `
+      <p class="form-hint">Connect TapDeck Supabase in Settings for 1-click cloud push, or copy the native <code>tapdeck-actions</code> snippet below and paste it into TapDeck Brain right now:</p>
+      <pre class="md-code" style="font-size:11.5px;margin:0;padding:10px;border-radius:10px;background:rgba(2,6,23,0.7);overflow-x:auto;"><code>${escapeHtml(
+        snippet
+      )}</code></pre>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-primary btn-sm" id="copyTdSnippetBtn">Copy tapdeck-actions JSON</button>
+        <button class="btn btn-sm" id="openTdBridgeSetupBtn">Connect Supabase Bridge</button>
+      </div>
+    `
+    }
+    <div class="modal-footer">
+      <button class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+    </div>
+  `);
+
+  card.querySelector('#copyTdSnippetBtn')?.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(snippet);
+    toast('Copied tapdeck-actions block — paste in TapDeck Brain!');
+  });
+  card.querySelector('#openTdBridgeSetupBtn')?.addEventListener('click', () => openSettingsModal('tapdeck'));
+  card.querySelector('#pushTdDirectBtn')?.addEventListener('click', async () => {
+    const targetKind = card.querySelector('#pushTdKind').value;
+    try {
+      const listId = state.tapdeckSnapshot?.defaultReminderListId || 'list_general';
+      const spaceId = state.tapdeckSnapshot?.matchedSpace?.id || null;
+      await pushItemToTapDeck({
+        url: state.settings.tapdeckSupabaseUrl,
+        anonKey: state.settings.tapdeckAnonKey,
+        accessToken: token,
+        targetKind,
+        item,
+        reminderListId: listId,
+        spaceId,
+      });
+      closeModal();
+      toast(`Pushed "${item.title}" to TapDeck Cloud!`);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+}
+
+// ============================================================================
+// Settings Modal (GitHub | TapDeck Bridge | Automation & Runner)
+// ============================================================================
+function openSettingsModal(initialTab = 'github') {
+  const s = state.settings;
+  const tdSess = state.tapdeckSession;
+  let activeTab = initialTab;
+
+  const card = openModal('');
+
+  const renderSettingsBody = () => {
+    card.innerHTML = `
+      <div class="modal-header">
+        <h3>Settings</h3>
+        <button class="icon-btn" data-close-modal>✕</button>
+      </div>
+      <div class="pill-tabs">
+        <button class="pill-tab ${activeTab === 'github' ? 'active' : ''}" data-s-tab="github">GitHub Sync</button>
+        <button class="pill-tab ${activeTab === 'tapdeck' ? 'active' : ''}" data-s-tab="tapdeck">TapDeck Bridge (Supabase)</button>
+        <button class="pill-tab ${activeTab === 'automation' ? 'active' : ''}" data-s-tab="automation">Automation &amp; Runner</button>
+      </div>
+
+      ${
+        activeTab === 'github'
+          ? `
+        <form id="settingsGithubForm" class="form-grid">
+          <div class="form-field">
+            <label>GitHub Username (for repo list)</label>
+            <input type="text" class="glass-input" name="githubUsername" value="${escapeHtml(s.githubUsername)}" />
+          </div>
+          <div class="form-field">
+            <label>Hub Repo Owner</label>
+            <input type="text" class="glass-input" name="owner" value="${escapeHtml(s.owner)}" />
+          </div>
+          <div class="form-field">
+            <label>Hub Repo Name</label>
+            <input type="text" class="glass-input" name="repo" value="${escapeHtml(s.repo)}" />
+          </div>
+          <div class="form-field">
+            <label>Branch</label>
+            <input type="text" class="glass-input" name="branch" value="${escapeHtml(s.branch || 'main')}" />
+          </div>
+          <div class="form-field full">
+            <label>Fine-Grained GitHub PAT (stored ONLY on this device)</label>
+            <input type="password" class="glass-input" name="token" value="${escapeHtml(s.token || '')}" placeholder="github_pat_... (Contents: Read & Write on project_dashboard)" />
+            <p class="form-hint">Enables private repo listing + direct commits from desktop and phone with zero backend server.</p>
+          </div>
+          <div class="form-field full">
+            <label>Token Storage Scope</label>
+            <select class="glass-select" name="tokenStorage">
+              <option value="local" ${s.tokenStorage === 'local' ? 'selected' : ''}>Remember on this device (localStorage — best for phone PWA)</option>
+              <option value="session" ${s.tokenStorage === 'session' ? 'selected' : ''}>Current tab session only (clears automatically when tab closes)</option>
+            </select>
+          </div>
+          <div class="modal-footer full" style="grid-column:1/-1;">
+            <button type="button" class="btn btn-sm" id="testGhBtn" style="margin-right:auto;">Test Connection</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="clearDraftsBtn">Clear Local Drafts</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save &amp; Sync</button>
+          </div>
+        </form>
+      `
+          : activeTab === 'tapdeck'
+          ? `
+        <div class="form-grid">
+          <p class="form-hint full" style="grid-column:1/-1;">Zero TapDeck code changes. Connect to your existing TapDeck Supabase project (same values as TapDeck's <code>VITE_SUPABASE_URL</code> &amp; <code>VITE_SUPABASE_ANON_KEY</code>).</p>
+          <div class="form-field full">
+            <label>TapDeck Supabase URL</label>
+            <input type="url" class="glass-input" id="tdUrlInput" value="${escapeHtml(s.tapdeckSupabaseUrl || '')}" placeholder="https://YOUR_PROJECT_REF.supabase.co" />
+          </div>
+          <div class="form-field full">
+            <label>TapDeck Supabase Publishable / Anon Key</label>
+            <input type="password" class="glass-input" id="tdAnonInput" value="${escapeHtml(s.tapdeckAnonKey || '')}" placeholder="eyJ... or sb_publishable_..." />
+          </div>
+          <div class="form-field full">
+            <label>TapDeck Space Name to Pull From</label>
+            <input type="text" class="glass-input" id="tdSpaceInput" value="${escapeHtml(s.tapdeckSpaceName || 'Project Dashboard')}" />
+          </div>
+
+          ${
+            tdSess?.accessToken
+              ? `
+            <div class="glass-card full" style="grid-column:1/-1;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span style="font-size:12.5px;color:var(--green);">Signed in as ${escapeHtml(tdSess.email || 'TapDeck user')}</span>
+              <button class="btn btn-danger btn-xs" id="tdSignOutBtn">Sign Out</button>
+            </div>
+          `
+              : `
+            <div class="form-field full">
+              <label>Sign In to TapDeck Account (Email 6-Digit OTP or Password)</label>
+              <input type="email" class="glass-input" id="tdEmailInput" placeholder="you@example.com" />
+            </div>
+            <div class="form-field">
+              <label>6-Digit OTP Code</label>
+              <input type="text" class="glass-input" id="tdOtpInput" placeholder="123456" />
+            </div>
+            <div class="form-field">
+              <label>Or Password</label>
+              <input type="password" class="glass-input" id="tdPassInput" placeholder="Optional password" />
+            </div>
+            <div class="full" style="grid-column:1/-1;display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="tdSendOtpBtn">Send 6-Digit OTP</button>
+              <button type="button" class="btn btn-primary btn-sm" id="tdVerifyOtpBtn">Verify OTP</button>
+              <button type="button" class="btn btn-sm" id="tdPassSignInBtn">Sign In w/ Password</button>
+            </div>
+          `
+          }
+          <div class="modal-footer full" style="grid-column:1/-1;">
+            <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+            <button type="button" class="btn btn-primary btn-sm" id="saveTdConfigBtn">Save TapDeck Config</button>
+          </div>
+        </div>
+      `
+          : `
+        <form id="settingsAutoForm" class="form-grid">
+          <p class="form-hint full" style="grid-column:1/-1;">Configure Step 6 plan execution runners and workflow dispatch. For Step 5 temporary 1-hour GitHub App sessions on your PC, see <code>docs/GITHUB_SESSION_AUTOMATION.md</code>.</p>
+          <div class="form-field full">
+            <label>Default GitHub Actions Workflow File</label>
+            <input type="text" class="glass-input" name="defaultWorkflowFile" value="${escapeHtml(
+              s.defaultWorkflowFile || 'sync-chats-index.yml'
+            )}" />
+          </div>
+          <div class="form-field full">
+            <label>Optional Local Runner / Antigravity SDK Webhook URL</label>
+            <input type="url" class="glass-input" name="runnerWebhookUrl" value="${escapeHtml(
+              s.runnerWebhookUrl || ''
+            )}" placeholder="http://127.0.0.1:4100/execute" />
+          </div>
+          <div class="modal-footer full" style="grid-column:1/-1;">
+            <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save Automation Settings</button>
+          </div>
+        </form>
+      `
+      }
+    `;
+
+    bindModalCloseButtons(card);
+    card.querySelectorAll('[data-s-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeTab = btn.dataset.sTab;
+        renderSettingsBody();
+      });
+    });
+
+    card.querySelector('#settingsGithubForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      saveSettings({
+        githubUsername: String(fd.get('githubUsername') || '').trim(),
+        owner: String(fd.get('owner') || '').trim(),
+        repo: String(fd.get('repo') || '').trim(),
+        branch: String(fd.get('branch') || 'main').trim(),
+        token: String(fd.get('token') || '').trim(),
+        tokenStorage: fd.get('tokenStorage'),
+      });
+      closeModal();
+      toast('Saved GitHub settings — syncing...');
+      await loadAllData(true);
+    });
+
+    card.querySelector('#testGhBtn')?.addEventListener('click', async () => {
+      const form = card.querySelector('#settingsGithubForm');
+      const fd = new FormData(form);
+      const res = await verifyGitHubConnection({
+        owner: String(fd.get('owner') || '').trim(),
+        repo: String(fd.get('repo') || '').trim(),
+        token: String(fd.get('token') || '').trim(),
+      });
+      toast(res.message, res.ok ? 'ok' : 'err');
+    });
+
+    card.querySelector('#clearDraftsBtn')?.addEventListener('click', async () => {
+      localStorage.removeItem(STORAGE.LOCAL_DATA);
+      toast('Cleared local draft overrides');
+      closeModal();
+      await loadAllData(false);
+    });
+
+    // TapDeck settings handlers
+    const persistTdFields = () => {
+      saveSettings({
+        tapdeckSupabaseUrl: card.querySelector('#tdUrlInput').value.trim(),
+        tapdeckAnonKey: card.querySelector('#tdAnonInput').value.trim(),
+        tapdeckSpaceName: card.querySelector('#tdSpaceInput').value.trim() || 'Project Dashboard',
+      });
+    };
+
+    card.querySelector('#saveTdConfigBtn')?.addEventListener('click', () => {
+      persistTdFields();
+      toast('Saved TapDeck Bridge config');
+      closeModal();
+    });
+
+    card.querySelector('#tdSendOtpBtn')?.addEventListener('click', async () => {
+      persistTdFields();
+      try {
+        await sendTapDeckEmailOtp({
+          url: state.settings.tapdeckSupabaseUrl,
+          anonKey: state.settings.tapdeckAnonKey,
+          email: card.querySelector('#tdEmailInput').value,
+        });
+        toast('Sent 6-digit OTP to your email!');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+
+    card.querySelector('#tdVerifyOtpBtn')?.addEventListener('click', async () => {
+      persistTdFields();
+      try {
+        const sess = await verifyTapDeckEmailOtp({
+          url: state.settings.tapdeckSupabaseUrl,
+          anonKey: state.settings.tapdeckAnonKey,
+          email: card.querySelector('#tdEmailInput').value,
+          otpCode: card.querySelector('#tdOtpInput').value,
+        });
+        saveTapDeckSession(sess);
+        toast(`Connected TapDeck as ${sess.email}!`);
+        renderSettingsBody();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+
+    card.querySelector('#tdPassSignInBtn')?.addEventListener('click', async () => {
+      persistTdFields();
+      try {
+        const sess = await signInTapDeckPassword({
+          url: state.settings.tapdeckSupabaseUrl,
+          anonKey: state.settings.tapdeckAnonKey,
+          email: card.querySelector('#tdEmailInput').value,
+          password: card.querySelector('#tdPassInput').value,
+        });
+        saveTapDeckSession(sess);
+        toast(`Connected TapDeck as ${sess.email}!`);
+        renderSettingsBody();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
+
+    card.querySelector('#tdSignOutBtn')?.addEventListener('click', () => {
+      saveTapDeckSession(null);
+      state.tapdeckSnapshot = null;
+      toast('Signed out of TapDeck Bridge');
+      renderSettingsBody();
+    });
+
+    card.querySelector('#settingsAutoForm')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      saveSettings({
+        defaultWorkflowFile: String(fd.get('defaultWorkflowFile') || '').trim(),
+        runnerWebhookUrl: String(fd.get('runnerWebhookUrl') || '').trim(),
+      });
+      toast('Saved automation settings');
+      closeModal();
+    });
+  };
+
+  renderSettingsBody();
+}
+
+// ============================================================================
+// Circle-Style Command Palette (Ctrl+K / Cmd+K)
+// ============================================================================
+function openCommandPalette() {
+  const projects = getMergedProjects();
+  const tasks = state.tasksDoc.items || [];
+  const chats = state.chatsIndexDoc.chats || [];
+
+  const actions = [
+    { label: 'Go to Home', kind: 'Nav', run: () => setView('home') },
+    { label: 'Go to Projects', kind: 'Nav', run: () => setView('projects') },
+    { label: 'Go to Tasks & Reminders', kind: 'Nav', run: () => setView('tasks') },
+    { label: 'Go to Code Conversations', kind: 'Nav', run: () => setView('chats') },
+    { label: 'New Work Task / Reminder / Idea', kind: 'Action', run: () => openTaskModal(null) },
+    { label: 'New Code Conversation / Plan', kind: 'Action', run: () => openChatEditorModal(null) },
+    { label: 'Pull Notes from TapDeck Space', kind: 'TapDeck', run: () => openTapDeckPullModal() },
+    { label: 'Bulk Import Work Backlog', kind: 'Action', run: () => openBulkImportModal() },
+    { label: 'Open GitHub & TapDeck Settings', kind: 'Settings', run: () => openSettingsModal() },
+    { label: 'Toggle Dark / Light Frosted Glass', kind: 'Theme', run: () => toggleTheme() },
+    ...projects.map((p) => ({
+      label: `Filter Project: ${p.title}`,
+      kind: 'Project',
+      run: () => {
+        state.scopeProjectId = p.id;
+        setView('tasks');
+      },
+    })),
+    ...tasks.slice(0, 15).map((t) => ({
+      label: t.title,
+      kind: t.kind || 'Task',
+      run: () => openTaskModal(t),
+    })),
+    ...chats.map((c) => ({
+      label: c.title,
+      kind: 'Chat',
+      run: async () => {
+        state.selectedChatId = c.id;
+        await ensureChatLoaded(c.id);
+        setView('chats');
+      },
+    })),
+  ];
+
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>Command Palette</h3>
+      <button class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <input type="search" id="cmdSearchInput" class="glass-input" placeholder="Type a command, project, task, or chat..." autofocus />
+    <div class="cmd-list" id="cmdResultsList"></div>
+  `);
+
+  const input = card.querySelector('#cmdSearchInput');
+  const listEl = card.querySelector('#cmdResultsList');
+
+  const renderList = () => {
+    const q = input.value.trim().toLowerCase();
+    const hits = actions.filter((a) => !q || a.label.toLowerCase().includes(q) || a.kind.toLowerCase().includes(q)).slice(0, 14);
+    listEl.innerHTML =
+      hits
+        .map(
+          (h, idx) => `
+      <button class="cmd-item ${idx === 0 ? 'selected' : ''}" data-cmd-idx="${idx}">
+        <span>${escapeHtml(h.label)}</span>
+        <span class="badge">${escapeHtml(h.kind)}</span>
+      </button>`
+        )
+        .join('') || '<div class="empty-state">No matches.</div>';
+
+    listEl.querySelectorAll('[data-cmd-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        closeModal();
+        hits[Number(btn.dataset.cmdIdx)].run();
+      });
+    });
+
+    input.onkeydown = (ev) => {
+      if (ev.key === 'Enter' && hits[0]) {
+        ev.preventDefault();
+        closeModal();
+        hits[0].run();
+      }
+    };
+  };
+
+  input.addEventListener('input', renderList);
+  renderList();
+  setTimeout(() => input.focus(), 20);
+}
+
+// ============================================================================
+// Helpers, URL Hooks & Boot
+// ============================================================================
+function downloadJson(filename, obj) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function setView(view) {
+  state.view = view;
+  closeMobileSidebar();
+  renderAll();
+}
+
+function toggleTheme() {
+  const next = state.ui.theme === 'dark' ? 'light' : 'dark';
+  saveUiPrefs({ theme: next });
+  applyThemeAndShell();
+}
+
+function closeMobileSidebar() {
+  document.getElementById('sidebar').classList.remove('mobile-open');
+  document.getElementById('sidebarBackdrop').classList.remove('open');
+}
+
+function handleUrlParams() {
+  const params = new URLSearchParams(window.location.search);
+  const addTask = params.get('addTask');
+  const importTapDeck = params.get('importTapDeck');
+  const project = params.get('project');
+  const kind = params.get('kind') || 'task';
+
+  if (project) state.scopeProjectId = project;
+
+  if (addTask) {
+    setView('tasks');
+    openTaskModal({
+      title: addTask,
+      projectId: project || '',
+      kind: ['task', 'reminder', 'idea'].includes(kind) ? kind : 'task',
+      priority: 'medium',
+      status: kind === 'idea' ? 'idea' : 'todo',
+      dateKey: kind === 'reminder' ? todayKey() : '',
+    });
+  } else if (importTapDeck === '1' || importTapDeck === 'true') {
+    openTapDeckPullModal();
+  }
+}
+
+function wireGlobalEvents() {
+  document.querySelectorAll('[data-view]').forEach((btn) => {
+    btn.addEventListener('click', () => setView(btn.dataset.view));
+  });
+
+  document.getElementById('workspaceHomeBtn').addEventListener('click', () => {
+    state.scopeProjectId = '';
+    setView('home');
+  });
+
+  document.getElementById('toggleSidebarBtn').addEventListener('click', () => {
+    saveUiPrefs({ sidebarCollapsed: !state.ui.sidebarCollapsed });
+    applyThemeAndShell();
+  });
+
+  document.getElementById('mobileMenuBtn').addEventListener('click', () => {
+    document.getElementById('sidebar').classList.toggle('mobile-open');
+    document.getElementById('sidebarBackdrop').classList.toggle('open');
+  });
+  document.getElementById('sidebarBackdrop').addEventListener('click', closeMobileSidebar);
+
+  document.getElementById('openCmdBtn').addEventListener('click', openCommandPalette);
+  document.getElementById('sidebarTapDeckBtn').addEventListener('click', () => {
+    closeMobileSidebar();
+    openTapDeckPullModal();
+  });
+  document.getElementById('sidebarSettingsBtn').addEventListener('click', () => {
+    closeMobileSidebar();
+    openSettingsModal('github');
+  });
+  document.getElementById('syncStatusPill').addEventListener('click', () => openSettingsModal('github'));
+  document.getElementById('globalNewTaskBtn').addEventListener('click', () => openTaskModal(null));
+  document.getElementById('refreshAllBtn').addEventListener('click', () => {
+    toast('Refreshing GitHub data...');
+    loadAllData(true);
+  });
+  document.getElementById('themeToggleBtn').addEventListener('click', toggleTheme);
+
+  document.getElementById('toggleRightPanelBtn').addEventListener('click', () => {
+    if (state.view === 'chats') {
+      setView('home');
+      saveUiPrefs({ rightPanelOpen: true });
+    } else {
+      saveUiPrefs({ rightPanelOpen: !state.ui.rightPanelOpen });
+    }
+    renderAll();
+  });
+  document.getElementById('closeRightPanelBtn').addEventListener('click', () => {
+    saveUiPrefs({ rightPanelOpen: false });
+    applyThemeAndShell();
+  });
+  document.getElementById('rightNewChatBtn').addEventListener('click', () => openChatEditorModal(null));
+  document.getElementById('rightChatSearch').addEventListener('input', (e) => {
+    state.rightPanelSearch = e.target.value;
+    renderRightChatsPanel();
+  });
+
+  document.getElementById('modalOverlay').addEventListener('click', (e) => {
+    if (e.target.id === 'modalOverlay') closeModal();
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      openCommandPalette();
+    } else if (e.key === 'Escape') {
+      closeModal();
+      closeMobileSidebar();
+      if (window.innerWidth < 1280 && state.ui.rightPanelOpen) {
+        saveUiPrefs({ rightPanelOpen: false });
+        applyThemeAndShell();
+      }
+    } else if (
+      e.key === '[' &&
+      !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '')
+    ) {
+      saveUiPrefs({ sidebarCollapsed: !state.ui.sidebarCollapsed });
+      applyThemeAndShell();
+    }
+  });
+}
+
+async function boot() {
+  applyThemeAndShell();
+  wireGlobalEvents();
+  await loadAllData(false);
+  handleUrlParams();
+
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+}
+
+boot();

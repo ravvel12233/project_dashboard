@@ -1,0 +1,53 @@
+const CACHE_NAME = 'project-dashboard-v1';
+const SHELL_ASSETS = [
+  './',
+  './index.html',
+  './styles.css',
+  './app.js',
+  './modules/githubApi.js',
+  './modules/markdown.js',
+  './modules/tapdeckBridge.js',
+  './manifest.webmanifest',
+  './icon.svg',
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).catch(() => {})
+  );
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    )
+  );
+  self.clients.claim();
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  // Always hit network first for live GitHub/Supabase APIs and JSON/Markdown data files
+  if (
+    url.origin !== self.location.origin ||
+    url.pathname.includes('/data/')
+  ) {
+    event.respondWith(
+      fetch(req).catch(() => caches.match(req))
+    );
+    return;
+  }
+  event.respondWith(
+    fetch(req)
+      .then((res) => {
+        const copy = res.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+        return res;
+      })
+      .catch(() => caches.match(req))
+  );
+});

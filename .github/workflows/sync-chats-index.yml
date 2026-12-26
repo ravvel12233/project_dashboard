@@ -1,0 +1,30 @@
+name: Auto-Index AI Chats
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'data/chats/*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rebuild-chat-index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rebuild data/chats/index.json from Markdown frontmatter
+        run: node scripts/rebuild-chat-index.mjs data/chats
+
+      - name: Commit updated chat index if changed
+        run: |
+          if [ -n "$(git status --porcelain data/chats/index.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/chats/index.json
+            git commit -m "Auto-index AI chats [skip ci]"
+            git push
+          fi

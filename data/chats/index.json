@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": 1798297157363,
+  "chats": [
+    {
+      "id": "chat_20261226_arch",
+      "title": "Project Dashboard Architecture & 6-Step Plan",
+      "project": "project_dashboard",
+      "status": "executed",
+      "tags": [
+        "architecture",
+        "plan",
+        "tapdeck"
+      ],
+      "updated": "2026-12-26",
+      "summary": "Core design decisions: TapDeck as Personal Life OS (untouched code), Project Dashboard as 100% GitHub-powered work hub, Supabase Space bridge, 1-hour GitHub App sessions, and Antigravity-style Code Conversations.",
+      "path": "data/chats/2026-12-26-hub-architecture.md"
+    },
+    {
+      "id": "chat_20261226_insp",
+      "title": "UI Inspiration Research — Circle Home × Homepage Glass",
+      "project": "project_dashboard",
+      "status": "plan",
+      "tags": [
+        "research",
+        "ui",
+        "circle",
+        "homepage"
+      ],
+      "updated": "2026-12-26",
+      "summary": "Design takeaways combining Circle's Linear-inspired collapsible sidebar + command palette with Homepage's dark frosted-glass aesthetic and live GitHub stat strips.",
+      "path": "data/chats/2026-12-26-dashboard-inspiration.md"
+    }
+  ]
+}
