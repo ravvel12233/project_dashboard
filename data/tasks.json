@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": 1798312687985,
+  "updatedAt": 1798314367255,
   "items": [
     {
       "id": "rem_20261226_06",
@@ -12,15 +12,15 @@
         "code-chats",
         "review"
       ],
-      "status": "todo",
+      "status": "done",
       "priority": "medium",
       "dateKey": null,
       "dueHour": null,
-      "done": false,
+      "done": true,
       "onHold": false,
       "url": "",
       "createdAt": 1766764800000,
-      "updatedAt": 1766764800000
+      "updatedAt": 1798314367251
     },
     {
       "id": "rem_20261226_01",
