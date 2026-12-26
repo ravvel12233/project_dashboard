@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": 1798317052848,
+  "updatedAt": 1798318280402,
   "items": [
     {
       "id": "rem_20261226_06",
@@ -24,7 +24,7 @@
     },
     {
       "id": "rem_20261226_01",
-      "kind": "task",
+      "kind": "idea",
       "title": "Publish project_dashboard to GitHub Pages & pin to phone Home Screen",
       "notes": "Enable GitHub Pages from main root and test Add to Home Screen on phone.",
       "projectId": "project_dashboard",
@@ -32,7 +32,7 @@
         "launch",
         "pwa"
       ],
-      "status": "todo",
+      "status": "idea",
       "priority": "high",
       "dateKey": "2027-01-02",
       "dueHour": null,
@@ -40,7 +40,7 @@
       "onHold": false,
       "url": "",
       "createdAt": 1766760000000,
-      "updatedAt": 1798317052845
+      "updatedAt": 1798318280399
     },
     {
       "id": "rem_20261226_02",
