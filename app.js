@@ -140,7 +140,9 @@ const state = {
     loadedImages: {}, // repoPath -> dataUrl
     activeProjectFilter: '',
     otherProjectsExpanded: false,
-    activeDetailTab: 'transcript', // kept for mobile tab switching if needed
+    activeDetailTab: 'transcript',
+    mobilePane: 'list', // 'list' | 'chat' | 'aux' (used on <= 820px phones)
+    scrollToBottomChatId: '',
     auxOpen: typeof window !== 'undefined' ? window.innerWidth >= 1240 : true,
     auxTab: 'artifacts', // 'artifacts' | 'materials'
     activeFilePath: '',
@@ -2338,6 +2340,16 @@ function applyThemeAndShell() {
   const shouldShowRight = state.ui.rightPanelOpen && state.view !== 'chats';
   rightPanel.classList.toggle('closed', !shouldShowRight);
 
+  const mainView = document.getElementById('mainView');
+  if (mainView) {
+    mainView.classList.toggle('is-mobile-chats', state.view === 'chats');
+  }
+  const mobileFab = document.getElementById('mobileFabNewTaskBtn');
+  if (mobileFab) {
+    const hideFab = state.view === 'chats' && state.aiRepo.mobilePane !== 'list';
+    mobileFab.classList.toggle('hidden', hideFab);
+  }
+
   const label = document.getElementById('sidebarRepoLabel');
   if (label) label.textContent = state.settings.githubUsername || state.settings.owner || 'github';
 }
@@ -2725,6 +2737,8 @@ function renderHomeView(container) {
       state.selectedChatId = btn.dataset.openChat;
       await ensureChatLoaded(state.selectedChatId);
       if (window.innerWidth <= 820) {
+        state.aiRepo.mobilePane = 'chat';
+        state.aiRepo.scrollToBottomChatId = state.selectedChatId;
         setView('chats');
       } else {
         saveUiPrefs({ rightPanelOpen: true });
@@ -6313,24 +6327,26 @@ function renderFullChatsView(container) {
       .join('');
 
     centerPaneHtml = `
-      <div class="section-head" style="flex-wrap:wrap;gap:8px;">
-        <div style="min-width:0;flex:1;">
-          <h2 style="font-size:15.5px;margin-bottom:4px;">${escapeHtml(selected.title)}</h2>
-          <div class="task-meta">
+      <div class="section-head ai-chat-head" style="flex-wrap:wrap;gap:8px;">
+        <button type="button" class="icon-btn btn-xs mobile-chat-only" id="mobileChatBackBtn" title="Back to chats" aria-label="Back to chats">←</button>
+        <div class="ai-chat-head-info" style="min-width:0;flex:1;">
+          <h2 class="ai-chat-head-title" style="font-size:15.5px;margin-bottom:4px;">${escapeHtml(selected.title)}</h2>
+          <div class="task-meta ai-chat-head-meta">
             <span class="badge ${getProjectStatusMeta(selected.project).badgeClass}"><span class="lang-dot" style="background:${getProjectStatusMeta(selected.project).color};width:6px;height:6px;"></span>${escapeHtml(selected.project || '_general')}</span>
             ${isSelectedProtected ? '<span class="badge badge-hold" title="Write-locked read-only repository">🔒 Protected</span>' : ''}
-            <span class="badge">${escapeHtml(selected.status || 'active')}</span>
+            <span class="badge desktop-chat-action">${escapeHtml(selected.status || 'active')}</span>
             <span class="muted-chip">${loadedAi?.turns?.length ?? selected.turnCount ?? 0} turns</span>
-            ${(selected.tags || []).map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}
+            ${(selected.tags || []).map((tg) => `<span class="muted-chip desktop-chat-action">#${escapeHtml(tg)}</span>`).join('')}
           </div>
         </div>
-        <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
-          <button type="button" class="icon-btn btn-xs" id="pinSelectedChatBtn" title="${selected.pinned ? 'Unpin' : 'Pin'} conversation" aria-label="Toggle pin">${selected.pinned ? '★' : '☆'}</button>
-          <button type="button" class="btn btn-ghost btn-xs" id="copyExecPromptBtn" title="Copy conversation context">Copy</button>
-          <button type="button" class="btn btn-ghost btn-xs" id="extractChatTaskBtn">+&nbsp;Task</button>
-          <button type="button" class="btn btn-ghost btn-xs" id="editSelectedChatBtn">Edit</button>
-          <button type="button" class="btn btn-xs ${state.aiRepo.auxOpen ? 'btn-primary' : ''}" id="toggleAuxPaneBtn">Artifacts (${artifacts.length + attachments.length})</button>
-          <button type="button" class="icon-btn btn-xs danger-icon" id="deleteSelectedChatBtn" title="Delete conversation" aria-label="Delete conversation">
+        <div class="ai-chat-head-actions" style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+          <button type="button" class="icon-btn btn-xs desktop-chat-action" id="pinSelectedChatBtn" title="${selected.pinned ? 'Unpin' : 'Pin'} conversation" aria-label="Toggle pin">${selected.pinned ? '★' : '☆'}</button>
+          <button type="button" class="btn btn-ghost btn-xs desktop-chat-action" id="copyExecPromptBtn" title="Copy conversation context">Copy</button>
+          <button type="button" class="btn btn-ghost btn-xs desktop-chat-action" id="extractChatTaskBtn">+&nbsp;Task</button>
+          <button type="button" class="btn btn-ghost btn-xs desktop-chat-action" id="editSelectedChatBtn">Edit</button>
+          <button type="button" class="btn btn-xs ${state.aiRepo.auxOpen ? 'btn-primary' : ''}" id="toggleAuxPaneBtn" title="Artifacts & Materials"><span class="desktop-chat-action">Artifacts</span><span class="mobile-chat-only">📄</span>&nbsp;(${artifacts.length + attachments.length})</button>
+          <button type="button" class="icon-btn btn-xs mobile-chat-only" id="mobileChatMoreBtn" aria-haspopup="menu" aria-expanded="false" title="Conversation actions" aria-label="Conversation actions">⋯</button>
+          <button type="button" class="icon-btn btn-xs danger-icon desktop-chat-action" id="deleteSelectedChatBtn" title="Delete conversation" aria-label="Delete conversation">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <polyline points="3 6 5 6 21 6"></polyline>
               <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
@@ -6401,10 +6417,10 @@ function renderFullChatsView(container) {
         }
 
         <form class="ai-composer-input-row" id="aiAppendForm">
-          <textarea class="glass-input" id="aiAppendInput" rows="2" placeholder="${
+          <textarea class="glass-input" id="aiAppendInput" rows="1" placeholder="${
             hasOrKey
-              ? `Prompt ${escapeHtml(activeModelObj.label)}… (type / for commands, @ for repo files/tasks, paste images)`
-              : `Write a note to commit to ${escapeHtml(repoSlug)}… (add OpenRouter key in Settings for live Gemini/Claude/GPT)`
+              ? `Message ${escapeHtml(activeModelObj.label)}…`
+              : `Write a note… (add OpenRouter key for AI)`
           }" aria-label="AI conversation prompt">${escapeHtml(comp.text || '')}</textarea>
           ${
             comp.streaming
@@ -6437,10 +6453,18 @@ function renderFullChatsView(container) {
   }
 
   const auxOpenClass = selected && state.aiRepo.auxOpen ? '' : 'aux-closed';
+  const mobilePane = !selected ? 'list' : state.aiRepo.mobilePane || 'list';
+  if (!selected && state.aiRepo.mobilePane !== 'list') {
+    state.aiRepo.mobilePane = 'list';
+  }
+  const mobileFabEl = document.getElementById('mobileFabNewTaskBtn');
+  if (mobileFabEl && state.view === 'chats') {
+    mobileFabEl.classList.toggle('hidden', mobilePane !== 'list');
+  }
 
   container.innerHTML = `
     <h2 class="mobile-view-title">AI Conversations</h2>
-    <div class="chats-workspace ${auxOpenClass}">
+    <div class="chats-workspace ${auxOpenClass}" data-mobile-pane="${escapeHtml(mobilePane)}">
       <section class="glass-card chats-list-pane">
         <div class="section-head">
           <h2>AI Conversations (${chats.length})</h2>
@@ -6509,11 +6533,14 @@ function renderFullChatsView(container) {
 
       <aside class="glass-card ai-aux-pane" aria-label="Artifacts and Materials">
         <div class="section-head">
-          <div class="pill-tabs">
-            <button type="button" class="pill-tab ${state.aiRepo.auxTab === 'artifacts' ? 'active' : ''}" data-aux-tab="artifacts">Artifacts (${artifacts.length + attachments.length})</button>
-            <button type="button" class="pill-tab ${state.aiRepo.auxTab === 'materials' ? 'active' : ''}" data-aux-tab="materials">Materials (${projMaterials.length + globalSkills.length + globalRules.length})</button>
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+            <button type="button" class="icon-btn btn-xs mobile-chat-only" id="mobileAuxBackBtn" title="Back to chat" aria-label="Back to chat">←</button>
+            <div class="pill-tabs">
+              <button type="button" class="pill-tab ${state.aiRepo.auxTab === 'artifacts' ? 'active' : ''}" data-aux-tab="artifacts">Artifacts (${artifacts.length + attachments.length})</button>
+              <button type="button" class="pill-tab ${state.aiRepo.auxTab === 'materials' ? 'active' : ''}" data-aux-tab="materials">Materials (${projMaterials.length + globalSkills.length + globalRules.length})</button>
+            </div>
           </div>
-          <button type="button" class="icon-btn btn-xs" id="closeAuxPaneBtn" title="Close pane" aria-label="Close artifacts pane">✕</button>
+          <button type="button" class="icon-btn btn-xs desktop-chat-action" id="closeAuxPaneBtn" title="Close pane" aria-label="Close artifacts pane">✕</button>
         </div>
         ${auxBodyHtml}
       </aside>
@@ -6562,17 +6589,28 @@ function renderFullChatsView(container) {
     btn.addEventListener('click', async () => {
       state.selectedChatId = btn.dataset.selectChat;
       state.aiRepo.activeFilePath = '';
+      state.aiRepo.mobilePane = 'chat';
+      state.aiRepo.scrollToBottomChatId = state.selectedChatId;
+      renderFullChatsView(container);
       await ensureChatLoaded(state.selectedChatId);
       const nextConv = (state.chatsIndexDoc.chats || []).find((c) => c.id === state.selectedChatId);
       if (nextConv) {
         state.aiRepo.composer.model = nextConv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
         if (nextConv.branch) checkBranchCloudVerify(nextConv, true);
       }
-      renderFullChatsView(container);
+      if (state.view === 'chats') renderFullChatsView(container);
     });
   });
 
-  // --- Bind Aux Pane Events ---
+  // --- Bind Mobile Back & Aux Pane Events ---
+  container.querySelector('#mobileChatBackBtn')?.addEventListener('click', () => {
+    state.aiRepo.mobilePane = 'list';
+    renderFullChatsView(container);
+  });
+  container.querySelector('#mobileAuxBackBtn')?.addEventListener('click', () => {
+    state.aiRepo.mobilePane = 'chat';
+    renderFullChatsView(container);
+  });
   container.querySelectorAll('[data-aux-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.aiRepo.auxTab = btn.dataset.auxTab;
@@ -6581,7 +6619,12 @@ function renderFullChatsView(container) {
     });
   });
   container.querySelector('#toggleAuxPaneBtn')?.addEventListener('click', () => {
-    state.aiRepo.auxOpen = !state.aiRepo.auxOpen;
+    if (window.innerWidth <= 820) {
+      state.aiRepo.auxOpen = true;
+      state.aiRepo.mobilePane = 'aux';
+    } else {
+      state.aiRepo.auxOpen = !state.aiRepo.auxOpen;
+    }
     renderFullChatsView(container);
   });
   container.querySelector('#closeAuxPaneBtn')?.addEventListener('click', () => {
@@ -6602,11 +6645,66 @@ function renderFullChatsView(container) {
       state.aiRepo.auxOpen = true;
       state.aiRepo.auxTab = 'artifacts';
       state.aiRepo.activeFilePath = btn.dataset.openAttachment;
+      if (window.innerWidth <= 820) state.aiRepo.mobilePane = 'aux';
       renderFullChatsView(container);
     });
   });
 
   if (!selected) return;
+
+  // Auto-scroll to newest turn when opening a chat
+  if (state.aiRepo.scrollToBottomChatId === selected.id && (loadedAi || loadedLegacy)) {
+    state.aiRepo.scrollToBottomChatId = '';
+    requestAnimationFrame(() => {
+      const scroller = document.getElementById('aiTurnsScroll');
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    });
+  }
+
+  // Mobile overflow actions sheet (Pin, Copy, + Task, Edit, Delete)
+  container.querySelector('#mobileChatMoreBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openPopoverMenu({
+      anchorEl: e.currentTarget,
+      title: selected.title,
+      items: [
+        { value: 'pin', label: selected.pinned ? '☆ Unpin conversation' : '★ Pin conversation' },
+        { value: 'copy', label: 'Copy conversation context' },
+        { value: 'task', label: '+ Create linked Work Task' },
+        { value: 'edit', label: 'Edit conversation details' },
+        { value: 'delete', label: 'Delete conversation' },
+      ],
+      currentValue: '',
+      width: 230,
+      onSelect: async (action) => {
+        if (action === 'pin') {
+          selected.pinned = !selected.pinned;
+          renderAll();
+          await persistAiConversationState(selected, `${selected.pinned ? 'Pin' : 'Unpin'} conversation: ${selected.title}`).catch(() => {});
+        } else if (action === 'copy') {
+          await ensureChatLoaded(selected.id);
+          const prompt = buildExecutionPromptForChat(selected, state.chatBodies[selected.path]?.body || '');
+          await navigator.clipboard.writeText(prompt);
+          toast('Copied AI conversation context!');
+        } else if (action === 'task') {
+          openTaskModal({
+            title: `Follow up: ${selected.title}`,
+            projectId: selected.project === '_general' ? '' : selected.project || '',
+            kind: 'task',
+            priority: 'medium',
+            notes: `Source AI conversation: ${selected.folderPath || selected.path}`,
+          });
+        } else if (action === 'edit') {
+          await ensureChatLoaded(selected.id);
+          openChatEditorModal(selected);
+        } else if (action === 'delete') {
+          await deleteChatEntry(selected);
+          state.aiRepo.mobilePane = 'list';
+          renderAll();
+        }
+      },
+    });
+  });
 
   // --- Bind Selected Conversation Actions ---
   container.querySelector('#pinSelectedChatBtn')?.addEventListener('click', async () => {
@@ -8002,6 +8100,8 @@ function openChatEditorModal(existing, defaultProjectId = '') {
     closeModal();
     state.selectedChatId = entry.id;
     state.aiRepo.activeDetailTab = 'transcript';
+    state.aiRepo.mobilePane = 'chat';
+    state.aiRepo.scrollToBottomChatId = entry.id;
     await saveChatFile(entry, bodyText, !isEdit);
     renderAll();
   });
@@ -8752,6 +8852,9 @@ function downloadJson(filename, obj) {
 }
 
 function setView(view) {
+  if (view === 'chats' && state.view === 'chats' && state.aiRepo.mobilePane !== 'list') {
+    state.aiRepo.mobilePane = 'list';
+  }
   state.view = view;
   state.taskFilter.openMenu = null;
   document.getElementById('mobileSheetScrim')?.classList.add('hidden');
