@@ -132,6 +132,10 @@
         </div>
 
         <div class="topbar-actions">
+          <button type="button" class="deploy-pill" id="deployWatchPill" aria-haspopup="menu" aria-expanded="false" title="Live GitHub deployment status" aria-label="Live deployment status">
+            <span class="deploy-pill-icon" id="deployPillIcon" aria-hidden="true"></span>
+            <span class="deploy-pill-text" id="deployPillText">Deploy</span>
+          </button>
           <button type="button" class="sync-pill" id="syncStatusPill" title="GitHub Sync Settings" aria-label="GitHub sync status">
             <span class="status-led" id="topbarSyncLed" aria-hidden="true"></span>
             <span id="topbarSyncText">Read-Only</span>
@@ -190,42 +194,42 @@
       </div>
     </div>
 
-    <!-- Mobile Floating iOS Capsule Dock + Thumb-Reachable '+' FAB -->
+    <!-- Mobile Docked Bottom Tab Bar + Floating '+' Action Button -->
     <div class="mobile-dock-wrap">
+      <button type="button" class="mobile-fab" id="mobileFabNewTaskBtn" aria-label="Quick capture" title="Quick capture">
+        <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
+          <line x1="12" y1="5" x2="12" y2="19"></line>
+          <line x1="5" y1="12" x2="19" y2="12"></line>
+        </svg>
+      </button>
       <nav class="mobile-bottom-nav" aria-label="Mobile navigation">
         <button type="button" class="mb-item active" data-view="home" aria-current="page">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.95" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 10.5L12 3l9 7.5"></path>
             <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"></path>
           </svg>
           <span>Home</span>
         </button>
         <button type="button" class="mb-item" data-view="projects">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.95" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"></path>
           </svg>
           <span>Projects</span>
         </button>
         <button type="button" class="mb-item" data-view="tasks">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.95" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="4" width="18" height="17" rx="2"></rect>
             <path d="M8 10h8M8 14h5"></path>
           </svg>
           <span>Tasks</span>
         </button>
         <button type="button" class="mb-item" data-view="chats">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.95" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
           </svg>
           <span>Chats</span>
         </button>
       </nav>
-      <button type="button" class="mobile-fab" id="mobileFabNewTaskBtn" aria-label="Create new task" title="New task">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
-          <line x1="12" y1="5" x2="12" y2="19"></line>
-          <line x1="5" y1="12" x2="19" y2="12"></line>
-        </svg>
-      </button>
     </div>
 
     <!-- Mobile Dropdown Action-Sheet Scrim -->

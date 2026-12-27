@@ -1,4 +1,4 @@
-const CACHE_NAME = 'project-dashboard-v17';
+const CACHE_NAME = 'project-dashboard-v18';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -26,6 +26,16 @@ self.addEventListener('activate', (event) => {
       Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  } else if (event.data?.type === 'PURGE_CACHE') {
+    event.waitUntil(
+      caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+    );
+  }
 });
 
 self.addEventListener('fetch', (event) => {

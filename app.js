@@ -3,6 +3,7 @@ import {
   deleteRepoFile,
   dispatchGitHubWorkflow,
   fetchGitHubRepos,
+  fetchRepoDeployStatus,
   readRepoFile,
   verifyGitHubConnection,
   writeRepoFile,
@@ -116,6 +117,20 @@ const state = {
   syncStatus: 'readonly', // 'connected' | 'readonly' | 'saving' | 'error'
   syncMessage: 'Read-Only',
   hasUnsyncedLocalDrafts: false,
+  deploy: {
+    byRepo: {}, // repoKey (owner/repo lower) -> normalized deploy status
+    lastCheckedAt: 0,
+    checking: false,
+    rateLimited: false,
+    watchBoostUntil: 0,
+    selfBaselineVersionId: null,
+    selfUpdateReady: false,
+    justWentLive: new Set(),
+    titleFlashText: '',
+    titleFlashUntil: 0,
+    swRegistration: null,
+    popoverOpen: false,
+  },
 };
 
 // ============================================================================
@@ -250,14 +265,699 @@ function slugify(str) {
   );
 }
 
-function toast(msg, kind = 'ok') {
+function toast(msg, kind = 'ok', opts = {}) {
   const stack = document.getElementById('toastStack');
   if (!stack) return;
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
-  el.textContent = msg;
+  const msgEl = document.createElement('span');
+  msgEl.className = 'toast-msg';
+  msgEl.textContent = msg;
+  el.appendChild(msgEl);
+
+  const hasAction = Boolean(opts && opts.actionLabel && (opts.onAction || opts.href));
+  const showClose = Boolean(opts && (opts.dismissible || opts.duration === 0));
+  if (hasAction || showClose) {
+    const actions = document.createElement('span');
+    actions.className = 'toast-actions';
+    if (hasAction) {
+      if (opts.href && !opts.onAction) {
+        const a = document.createElement('a');
+        a.className = 'toast-action-btn';
+        a.href = opts.href;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.textContent = opts.actionLabel;
+        a.addEventListener('click', () => el.remove());
+        actions.appendChild(a);
+      } else {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'toast-action-btn';
+        btn.textContent = opts.actionLabel;
+        btn.addEventListener('click', () => {
+          el.remove();
+          if (opts.onAction) opts.onAction();
+        });
+        actions.appendChild(btn);
+      }
+    }
+    if (showClose) {
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'toast-close-btn';
+      closeBtn.setAttribute('aria-label', 'Dismiss notification');
+      closeBtn.textContent = '✕';
+      closeBtn.addEventListener('click', () => el.remove());
+      actions.appendChild(closeBtn);
+    }
+    el.appendChild(actions);
+  }
+
   stack.appendChild(el);
-  setTimeout(() => el.remove(), 3600);
+  const duration = opts && typeof opts.duration === 'number' ? opts.duration : 3600;
+  if (duration > 0) {
+    setTimeout(() => el.remove(), duration);
+  }
+}
+
+// ============================================================================
+// Live Git Push Deployment Pipeline Tracker (Actions Runs + Deployments API)
+// ============================================================================
+const BASE_DOC_TITLE = 'Project Dashboard — Work Hub';
+let deployPollTimer = null;
+let deployTickTimer = null;
+
+function getSelfRepoKey() {
+  const owner = (state.settings.owner || 'ravvel12233').trim();
+  const repo = (state.settings.repo || 'project_dashboard').trim();
+  return `${owner}/${repo}`.toLowerCase();
+}
+
+function formatElapsedSeconds(isoStart) {
+  if (!isoStart) return '0s';
+  const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(isoStart)) / 1000));
+  if (!Number.isFinite(diffSec)) return '0s';
+  if (diffSec < 60) return `${diffSec}s`;
+  const m = Math.floor(diffSec / 60);
+  const s = diffSec % 60;
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+function getTrackedDeployRepos(includeAll = false) {
+  const selfOwner = (state.settings.owner || 'ravvel12233').trim();
+  const selfRepo = (state.settings.repo || 'project_dashboard').trim();
+  const selfKey = `${selfOwner}/${selfRepo}`.toLowerCase();
+  const merged = getMergedProjects();
+  const selfProject = merged.find((p) => String(p.repo || '').toLowerCase() === selfKey);
+
+  const list = [
+    {
+      key: selfKey,
+      owner: selfOwner,
+      repo: selfRepo,
+      fullName: `${selfOwner}/${selfRepo}`,
+      name: selfProject?.title || selfRepo,
+      liveUrl:
+        selfProject?.liveUrl ||
+        (location.protocol.startsWith('http') && !location.hostname.includes('127.0.0.1') && !location.hostname.includes('localhost')
+          ? location.origin + location.pathname
+          : `https://${selfOwner}.github.io/${selfRepo}/`),
+      htmlUrl: selfProject?.htmlUrl || `https://github.com/${selfOwner}/${selfRepo}`,
+      isSelf: true,
+    },
+  ];
+
+  const hasPat = Boolean(state.settings.token);
+  const maxExtras = hasPat ? 8 : includeAll ? 3 : 0;
+  const seen = new Set([selfKey]);
+
+  for (const p of merged) {
+    if (list.length >= 1 + maxExtras) break;
+    const slug = String(p.repo || '').trim();
+    if (!slug.includes('/')) continue;
+    const key = slug.toLowerCase();
+    if (seen.has(key)) continue;
+    const [owner, repo] = slug.split('/');
+    if (!owner || !repo) continue;
+    seen.add(key);
+    list.push({
+      key,
+      owner,
+      repo,
+      fullName: `${owner}/${repo}`,
+      name: p.title || repo,
+      liveUrl: p.liveUrl || '',
+      htmlUrl: p.htmlUrl || `https://github.com/${owner}/${repo}`,
+      isSelf: false,
+    });
+  }
+
+  return list;
+}
+
+async function pingServiceWorkerUpdate() {
+  try {
+    const reg =
+      state.deploy.swRegistration ||
+      (navigator.serviceWorker ? await navigator.serviceWorker.getRegistration() : null);
+    if (reg) {
+      await reg.update().catch(() => {});
+      if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+    }
+  } catch {
+    // ignore SW errors in non-SW environments
+  }
+}
+
+async function forceReloadFreshBuild() {
+  try {
+    const reg =
+      state.deploy.swRegistration ||
+      (navigator.serviceWorker ? await navigator.serviceWorker.getRegistration() : null);
+    if (reg) {
+      await reg.update().catch(() => {});
+      if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+      if (reg.active) reg.active.postMessage({ type: 'PURGE_CACHE' });
+    }
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch {
+    // fall through to reload
+  }
+  window.location.reload();
+}
+
+function getActiveDeployingEntries() {
+  return Object.values(state.deploy.byRepo).filter((d) => d && d.state === 'deploying');
+}
+
+function updateDocumentTitleForDeploy() {
+  const active = getActiveDeployingEntries();
+  if (active.length > 0) {
+    const lead = active[0];
+    const elapsed = formatElapsedSeconds(lead.startedAt || lead.updatedAt);
+    const stageTxt = lead.stage ? `${lead.stage} ` : '';
+    document.title = `⟳ Deploying ${lead.repo} (${stageTxt}${elapsed}) · Work Hub`;
+    return;
+  }
+  if (state.deploy.titleFlashText && Date.now() < state.deploy.titleFlashUntil) {
+    document.title = state.deploy.titleFlashText;
+    return;
+  }
+  if (state.deploy.titleFlashText && Date.now() >= state.deploy.titleFlashUntil) {
+    state.deploy.titleFlashText = '';
+    state.deploy.titleFlashUntil = 0;
+  }
+  if (document.title !== BASE_DOC_TITLE) {
+    document.title = BASE_DOC_TITLE;
+  }
+}
+
+function ensureDeployTicker() {
+  const needsTick =
+    getActiveDeployingEntries().length > 0 ||
+    (state.deploy.titleFlashUntil > 0 && Date.now() < state.deploy.titleFlashUntil);
+
+  if (needsTick && !deployTickTimer) {
+    deployTickTimer = setInterval(() => {
+      updateDeployTimersInDom();
+      updateDocumentTitleForDeploy();
+      if (
+        getActiveDeployingEntries().length === 0 &&
+        (!state.deploy.titleFlashUntil || Date.now() >= state.deploy.titleFlashUntil)
+      ) {
+        clearInterval(deployTickTimer);
+        deployTickTimer = null;
+        updateDocumentTitleForDeploy();
+      }
+    }, 1000);
+  } else if (!needsTick && deployTickTimer) {
+    clearInterval(deployTickTimer);
+    deployTickTimer = null;
+  }
+}
+
+function updateDeployTimersInDom() {
+  document.querySelectorAll('[data-deploy-timer]').forEach((el) => {
+    const iso = el.dataset.deployTimer;
+    if (iso) el.textContent = formatElapsedSeconds(iso);
+  });
+  updateTopbarDeployPill();
+}
+
+function updateTopbarDeployPill() {
+  const pill = document.getElementById('deployWatchPill');
+  const iconEl = document.getElementById('deployPillIcon');
+  const textEl = document.getElementById('deployPillText');
+  if (!pill || !iconEl || !textEl) return;
+
+  const selfKey = getSelfRepoKey();
+  const selfInfo = state.deploy.byRepo[selfKey] || null;
+  const active = getActiveDeployingEntries();
+  const failed = Object.values(state.deploy.byRepo).filter((d) => d && d.state === 'failed');
+  const isMobile = window.innerWidth <= 820;
+
+  pill.classList.remove('is-deploying', 'is-live', 'is-fresh', 'is-failed');
+  iconEl.innerHTML = '';
+
+  if (active.length > 0) {
+    const lead = active.find((d) => d.repoKey === selfKey) || active[0];
+    const elapsed = formatElapsedSeconds(lead.startedAt || lead.updatedAt);
+    pill.classList.add('is-deploying');
+    iconEl.innerHTML = '<span class="deploy-spinner">⟳</span>';
+    textEl.textContent = isMobile
+      ? elapsed
+      : `${lead.stage || 'Deploying'} · ${elapsed}`;
+    pill.title = `Deploying ${lead.owner}/${lead.repo} (${lead.stage || 'Building'} · ${elapsed})`;
+    return;
+  }
+
+  if (state.deploy.selfUpdateReady) {
+    pill.classList.add('is-live', 'is-fresh');
+    textEl.textContent = isMobile ? 'Update' : '✓ Live · Reload';
+    pill.title = 'New dashboard build is live — click to reload';
+    return;
+  }
+
+  if (selfInfo?.state === 'failed' || failed.length > 0) {
+    const f = selfInfo?.state === 'failed' ? selfInfo : failed[0];
+    pill.classList.add('is-failed');
+    textEl.textContent = isMobile ? 'Failed' : `✕ ${f.repo} failed`;
+    pill.title = `Deployment failed for ${f.owner}/${f.repo}`;
+    return;
+  }
+
+  if (selfInfo?.state === 'live') {
+    const isFresh = state.deploy.justWentLive.has(selfKey);
+    pill.classList.add('is-live');
+    if (isFresh) pill.classList.add('is-fresh');
+    const age = selfInfo.finishedAt ? relativeTime(selfInfo.finishedAt) : '';
+    textEl.textContent = isMobile
+      ? 'Live'
+      : isFresh
+      ? '✓ Live · just now'
+      : age
+      ? `✓ Live · ${age}`
+      : '✓ Live';
+    pill.title = `${selfInfo.owner}/${selfInfo.repo} live (${selfInfo.headSha || 'latest'})`;
+    return;
+  }
+
+  if (state.deploy.checking) {
+    iconEl.innerHTML = '<span class="deploy-spinner">⟳</span>';
+    pill.classList.add('is-deploying');
+    textEl.textContent = isMobile ? '…' : 'Checking…';
+    return;
+  }
+
+  textEl.textContent = 'Deploy';
+  pill.title = 'Watch live GitHub deployments';
+}
+
+function renderProjectDeployBadgeHtml(repoSlug, fallbackLiveUrl = '') {
+  const key = String(repoSlug || '').trim().toLowerCase();
+  if (!key) return '';
+  const info = state.deploy.byRepo[key];
+  if (!info || info.state === 'idle') return '';
+
+  const isSelf = key === getSelfRepoKey();
+  const liveHref = info.environmentUrl || fallbackLiveUrl || '';
+  const isFresh = state.deploy.justWentLive.has(key);
+
+  if (info.state === 'deploying') {
+    const elapsed = formatElapsedSeconds(info.startedAt || info.updatedAt);
+    const stageStr = info.stage ? ` · ${escapeHtml(info.stage)}` : '';
+    const inner = `<span class="deploy-spinner" aria-hidden="true">⟳</span><span>Deploying${stageStr}</span><span data-deploy-timer="${escapeHtml(info.startedAt || info.updatedAt)}">${escapeHtml(elapsed)}</span>`;
+    return `
+      <div class="project-deploy-strip">
+        ${
+          info.logUrl
+            ? `<a class="deploy-badge is-deploying" href="${escapeHtml(info.logUrl)}" target="_blank" rel="noopener" title="Open live Actions pipeline log">${inner}</a>`
+            : `<span class="deploy-badge is-deploying">${inner}</span>`
+        }
+      </div>`;
+  }
+
+  if (info.state === 'failed') {
+    const age = info.finishedAt ? ` · ${relativeTime(info.finishedAt)}` : '';
+    return `
+      <div class="project-deploy-strip">
+        <span class="deploy-badge is-failed">✕ Failed${escapeHtml(age)}</span>
+        ${
+          info.logUrl
+            ? `<a class="deploy-card-cta is-failed" href="${escapeHtml(info.logUrl)}" target="_blank" rel="noopener" title="Inspect failed Actions log">View Log&nbsp;↗</a>`
+            : ''
+        }
+      </div>`;
+  }
+
+  if (info.state === 'live') {
+    const ageLabel = isFresh ? 'just now' : info.finishedAt ? relativeTime(info.finishedAt) : '';
+    const badgeInner = `✓ Live${ageLabel ? ` · ${escapeHtml(ageLabel)}` : ''}`;
+    let ctaHtml = '';
+    if (isSelf && state.deploy.selfUpdateReady) {
+      ctaHtml = `<button type="button" class="deploy-card-cta" data-deploy-reload-self="1" title="Clear cache and reload new build">Reload now</button>`;
+    } else if (isFresh && liveHref) {
+      ctaHtml = `<a class="deploy-card-cta" href="${escapeHtml(liveHref)}" target="_blank" rel="noopener" title="Open freshly deployed live site">Open Live&nbsp;↗</a>`;
+    }
+    return `
+      <div class="project-deploy-strip">
+        ${
+          info.logUrl
+            ? `<a class="deploy-badge is-live ${isFresh ? 'is-fresh' : ''}" href="${escapeHtml(info.logUrl)}" target="_blank" rel="noopener" title="Last successful deployment${info.headSha ? ` (${info.headSha})` : ''}">${badgeInner}</a>`
+            : `<span class="deploy-badge is-live ${isFresh ? 'is-fresh' : ''}">${badgeInner}</span>`
+        }
+        ${ctaHtml}
+      </div>`;
+  }
+
+  return '';
+}
+
+function refreshDeployBadgesInDom() {
+  document.querySelectorAll('.project-deploy-slot[data-deploy-repo]').forEach((slot) => {
+    const slug = slot.dataset.deployRepo || '';
+    const liveUrl = slot.dataset.deployLive || '';
+    slot.innerHTML = renderProjectDeployBadgeHtml(slug, liveUrl);
+    slot.querySelectorAll('[data-deploy-reload-self]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        forceReloadFreshBuild();
+      });
+    });
+  });
+}
+
+function updateDeployChrome() {
+  updateTopbarDeployPill();
+  updateDocumentTitleForDeploy();
+  ensureDeployTicker();
+  if (state.deploy.popoverOpen && activePopoverAnchor?.id === 'deployWatchPill') {
+    renderDeployPopoverContent();
+  }
+}
+
+function scheduleNextDeployPoll() {
+  if (deployPollTimer) {
+    clearTimeout(deployPollTimer);
+    deployPollTimer = null;
+  }
+  if (document.hidden) return;
+
+  const hasPat = Boolean(state.settings.token);
+  const anyDeploying = getActiveDeployingEntries().length > 0;
+  const boosted = Date.now() < state.deploy.watchBoostUntil;
+
+  let delayMs;
+  if (state.deploy.rateLimited) {
+    delayMs = 5 * 60 * 1000;
+  } else if (anyDeploying) {
+    delayMs = hasPat ? 5000 : 12000;
+  } else if (boosted) {
+    delayMs = hasPat ? 6000 : 15000;
+  } else {
+    delayMs = hasPat ? 30000 : 60000;
+  }
+
+  deployPollTimer = setTimeout(() => {
+    pollDeployStatuses({ includeAll: hasPat || anyDeploying || boosted, silent: true });
+  }, delayMs);
+}
+
+function boostDeployWatch(durationMs = 120000, immediateDelayMs = 1200) {
+  state.deploy.watchBoostUntil = Math.max(state.deploy.watchBoostUntil, Date.now() + durationMs);
+  state.deploy.rateLimited = false;
+  if (deployPollTimer) {
+    clearTimeout(deployPollTimer);
+    deployPollTimer = null;
+  }
+  deployPollTimer = setTimeout(() => {
+    pollDeployStatuses({ includeAll: true, silent: true });
+  }, immediateDelayMs);
+}
+
+async function pollDeployStatuses({ includeAll = false, silent = true } = {}) {
+  if (state.deploy.checking) return;
+  const targets = getTrackedDeployRepos(includeAll);
+  if (!targets.length) return;
+
+  state.deploy.checking = true;
+  if (!silent) updateTopbarDeployPill();
+
+  const token = state.settings.token || '';
+  const selfKey = getSelfRepoKey();
+
+  try {
+    const results = await Promise.all(
+      targets.map(async (target) => {
+        const res = await fetchRepoDeployStatus({
+          owner: target.owner,
+          repo: target.repo,
+          token,
+        });
+        return { target, res };
+      })
+    );
+
+    let hitRateLimit = false;
+    for (const { target, res } of results) {
+      if (!res) continue;
+      if (res.rateLimited) {
+        hitRateLimit = true;
+        break;
+      }
+      if (res.rateRemaining !== null && res.rateRemaining !== undefined) {
+        state.rateRemaining = res.rateRemaining;
+      }
+
+      const prev = state.deploy.byRepo[target.key] || null;
+      state.deploy.byRepo[target.key] = res;
+
+      // Initialize baseline version for self repo on first settled load
+      if (target.isSelf && state.deploy.selfBaselineVersionId === null && res.state === 'live' && res.versionId) {
+        state.deploy.selfBaselineVersionId = res.versionId;
+      }
+
+      const selfFinishedNewDeploy =
+        target.isSelf &&
+        res.state === 'live' &&
+        ((prev && prev.state === 'deploying') ||
+          (state.deploy.selfBaselineVersionId &&
+            res.versionId &&
+            res.versionId !== state.deploy.selfBaselineVersionId));
+
+      const otherWentLive = !target.isSelf && prev && prev.state === 'deploying' && res.state === 'live';
+      const wentFailed = prev && prev.state === 'deploying' && res.state === 'failed';
+
+      if (selfFinishedNewDeploy) {
+        state.deploy.selfBaselineVersionId = res.versionId || state.deploy.selfBaselineVersionId;
+        state.deploy.selfUpdateReady = true;
+        state.deploy.justWentLive.add(target.key);
+        state.deploy.titleFlashText = '✓ Live · Work Hub';
+        state.deploy.titleFlashUntil = Date.now() + 14000;
+        pingServiceWorkerUpdate();
+        toast(`✓ ${target.repo} is Live — ready to check`, 'ok', {
+          actionLabel: 'Reload now',
+          onAction: () => forceReloadFreshBuild(),
+          duration: 0,
+          dismissible: true,
+        });
+      } else if (otherWentLive) {
+        state.deploy.justWentLive.add(target.key);
+        state.deploy.titleFlashText = `✓ ${target.repo} Live · Work Hub`;
+        state.deploy.titleFlashUntil = Date.now() + 10000;
+        const liveHref = res.environmentUrl || target.liveUrl || target.htmlUrl;
+        toast(`✓ ${target.repo} is Live · just now`, 'ok', {
+          actionLabel: liveHref ? 'Open Live ↗' : '',
+          href: liveHref,
+          duration: 12000,
+          dismissible: true,
+        });
+      } else if (wentFailed) {
+        state.deploy.titleFlashText = `✕ ${target.repo} failed · Work Hub`;
+        state.deploy.titleFlashUntil = Date.now() + 10000;
+        toast(`✕ ${target.repo} deployment failed`, 'err', {
+          actionLabel: res.logUrl ? 'View Log ↗' : '',
+          href: res.logUrl,
+          duration: 14000,
+          dismissible: true,
+        });
+      }
+    }
+
+    state.deploy.rateLimited = hitRateLimit;
+    state.deploy.lastCheckedAt = Date.now();
+  } finally {
+    state.deploy.checking = false;
+    updateDeployChrome();
+    refreshDeployBadgesInDom();
+    scheduleNextDeployPoll();
+  }
+}
+
+function renderDeployPopoverContent() {
+  const pop = document.getElementById('globalPopoverMenu');
+  if (!pop || pop.classList.contains('hidden')) return;
+
+  const targets = getTrackedDeployRepos(true);
+  const boostActive = Date.now() < state.deploy.watchBoostUntil;
+  const checkedLabel = state.deploy.lastCheckedAt
+    ? `Checked ${relativeTime(new Date(state.deploy.lastCheckedAt).toISOString()) || 'just now'}`
+    : 'Not checked yet';
+
+  const rowsHtml = targets
+    .map((t) => {
+      const info = state.deploy.byRepo[t.key];
+      const isFresh = state.deploy.justWentLive.has(t.key);
+      const liveHref = info?.environmentUrl || t.liveUrl || '';
+      const rowStateClass =
+        info?.state === 'deploying'
+          ? 'is-deploying'
+          : info?.state === 'failed'
+          ? 'is-failed'
+          : '';
+
+      let statusChip = '<span class="muted-chip">No pipeline</span>';
+      if (info?.state === 'deploying') {
+        const elapsed = formatElapsedSeconds(info.startedAt || info.updatedAt);
+        statusChip = `<span class="deploy-badge is-deploying"><span class="deploy-spinner">⟳</span><span>${escapeHtml(info.stage || 'Deploying')}</span><span data-deploy-timer="${escapeHtml(info.startedAt || info.updatedAt)}">${escapeHtml(elapsed)}</span></span>`;
+      } else if (info?.state === 'live') {
+        const age = isFresh ? 'just now' : info.finishedAt ? relativeTime(info.finishedAt) : '';
+        statusChip = `<span class="deploy-badge is-live ${isFresh ? 'is-fresh' : ''}">✓ Live${age ? ` · ${escapeHtml(age)}` : ''}</span>`;
+      } else if (info?.state === 'failed') {
+        statusChip = `<span class="deploy-badge is-failed">✕ Failed</span>`;
+      }
+
+      const stagesHtml =
+        info?.stages && info.stages.length > 0
+          ? `<div class="deploy-stages-strip">${info.stages
+              .map((st) => {
+                const cls =
+                  st.status === 'completed'
+                    ? st.conclusion === 'success'
+                      ? 'done'
+                      : 'failed'
+                    : st.status === 'in_progress'
+                    ? 'active'
+                    : '';
+                const sym =
+                  cls === 'done'
+                    ? '✓'
+                    : cls === 'failed'
+                    ? '✕'
+                    : cls === 'active'
+                    ? '<span class="deploy-spinner">⟳</span>'
+                    : '○';
+                return `<span class="deploy-stage-chip ${cls}">${sym} ${escapeHtml(st.name)}</span>`;
+              })
+              .join('<span style="color:var(--text-muted);">→</span>')}</div>`
+          : '';
+
+      const commitHtml =
+        info && (info.headSha || info.commitTitle)
+          ? `<div class="deploy-pop-commit">${info.headSha ? `<code>${escapeHtml(info.headSha)}</code>` : ''}${escapeHtml(info.commitTitle || info.workflowName || '')}</div>`
+          : '';
+
+      const actions = [];
+      if (t.isSelf && state.deploy.selfUpdateReady) {
+        actions.push(`<button type="button" class="deploy-card-cta" data-pop-reload-self="1">Reload now</button>`);
+      }
+      if (liveHref && info?.state === 'live') {
+        actions.push(
+          `<a class="${isFresh ? 'deploy-card-cta' : 'btn btn-ghost btn-xs'}" href="${escapeHtml(liveHref)}" target="_blank" rel="noopener">Open Live&nbsp;↗</a>`
+        );
+      }
+      if (info?.logUrl) {
+        actions.push(
+          `<a class="btn btn-ghost btn-xs" href="${escapeHtml(info.logUrl)}" target="_blank" rel="noopener">Log&nbsp;↗</a>`
+        );
+      }
+
+      return `
+        <div class="deploy-pop-row ${rowStateClass}">
+          <div class="deploy-pop-row-top">
+            <span class="deploy-pop-repo">${escapeHtml(t.repo)}${t.isSelf ? ' <span class="muted-chip" style="font-size:10px;padding:0 5px;">this app</span>' : ''}</span>
+            ${statusChip}
+          </div>
+          ${stagesHtml}
+          ${commitHtml}
+          <div class="deploy-pop-row-foot">
+            <span>${escapeHtml(info?.workflowName || info?.environment || (t.isSelf ? 'GitHub Pages' : 'GitHub'))}</span>
+            <span class="deploy-pop-row-actions">${actions.join('')}</span>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  pop.innerHTML = `
+    <div class="deploy-pop">
+      <div class="deploy-pop-head">
+        <span class="deploy-pop-title">Live Deployments</span>
+        <div class="deploy-pop-head-actions">
+          <button type="button" class="btn btn-xs ${boostActive ? 'btn-primary' : ''}" id="deployPopWatchPushBtn" title="Poll every few seconds for 2 minutes after git push">
+            ${boostActive ? 'Watching…' : 'Watch Push'}
+          </button>
+          <button type="button" class="btn btn-ghost btn-xs" id="deployPopCheckBtn" ${state.deploy.checking ? 'disabled' : ''}>
+            ${state.deploy.checking ? 'Checking…' : 'Check'}
+          </button>
+        </div>
+      </div>
+      ${
+        state.deploy.selfUpdateReady
+          ? `<div class="deploy-self-banner">
+              <span>✓ New ${escapeHtml(state.settings.repo || 'dashboard')} build is live</span>
+              <button type="button" class="btn btn-primary btn-xs" data-pop-reload-self="1">Reload now</button>
+            </div>`
+          : ''
+      }
+      <div class="deploy-pop-list">${rowsHtml || '<div class="empty-state" style="padding:14px;">No repositories tracked yet.</div>'}</div>
+      <div class="deploy-pop-foot">
+        <span>${escapeHtml(state.deploy.rateLimited ? 'GitHub rate limit reached — add PAT in Settings' : checkedLabel)}</span>
+        <span>${state.settings.token ? '5s live / 30s idle' : 'Add PAT for faster watch'}</span>
+      </div>
+    </div>
+  `;
+
+  pop.querySelectorAll('[data-pop-reload-self]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      forceReloadFreshBuild();
+    });
+  });
+
+  pop.querySelector('#deployPopCheckBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    pollDeployStatuses({ includeAll: true, silent: false });
+  });
+
+  pop.querySelector('#deployPopWatchPushBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    boostDeployWatch(120000, 100);
+    toast('Watching GitHub pipelines at fast cadence for 2 min');
+    renderDeployPopoverContent();
+  });
+}
+
+function openDeployWatchPopover(anchorEl) {
+  const pop = document.getElementById('globalPopoverMenu');
+  if (!pop || !anchorEl) return;
+
+  if (!pop.classList.contains('hidden') && activePopoverAnchor === anchorEl) {
+    closeGlobalPopover();
+    return;
+  }
+
+  closeGlobalPopover();
+  activePopoverAnchor = anchorEl;
+  state.deploy.popoverOpen = true;
+  anchorEl.classList.add('is-open');
+  anchorEl.setAttribute('aria-expanded', 'true');
+
+  pop.classList.remove('hidden');
+  renderDeployPopoverContent();
+  positionGlobalPopover(pop, anchorEl, 330);
+
+  // Trigger a fresh check when opening if stale (> 10s)
+  if (!state.deploy.checking && Date.now() - state.deploy.lastCheckedAt > 10000) {
+    pollDeployStatuses({ includeAll: true, silent: true });
+  }
+}
+
+function startDeployWatcher() {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (deployPollTimer) {
+        clearTimeout(deployPollTimer);
+        deployPollTimer = null;
+      }
+    } else {
+      pollDeployStatuses({ includeAll: Boolean(state.settings.token), silent: true });
+    }
+  });
+  pollDeployStatuses({ includeAll: true, silent: true });
 }
 
 // ============================================================================
@@ -275,6 +975,7 @@ function closeGlobalPopover() {
     pop.style.minWidth = '';
   }
   document.getElementById('popoverScrim')?.classList.add('hidden');
+  state.deploy.popoverOpen = false;
   if (activePopoverAnchor) {
     activePopoverAnchor.classList.remove('is-open');
     activePopoverAnchor.setAttribute('aria-expanded', 'false');
@@ -810,6 +1511,7 @@ async function persistDataFile(path, contentString, commitMessage) {
       localStorage.removeItem(STORAGE.LOCAL_DATA);
       updateSyncIndicators();
       toast(`Committed ${path} to GitHub`, 'ok');
+      boostDeployWatch(90000, 3000);
       return true;
     } catch (err) {
       state.syncStatus = 'error';
@@ -1029,6 +1731,7 @@ function renderSidebarAndChrome() {
 
   applyThemeAndShell();
   updateSyncIndicators();
+  updateTopbarDeployPill();
 }
 
 function renderAll() {
@@ -1381,6 +2084,7 @@ function renderProjectCardHtml(p, compact = false) {
         </button>
       </div>
       <p class="project-desc">${escapeHtml(p.notes || 'No project notes yet.')}</p>
+      <div class="project-deploy-slot" data-deploy-repo="${escapeHtml(String(p.repo || '').toLowerCase())}" data-deploy-live="${escapeHtml(p.liveUrl || '')}">${renderProjectDeployBadgeHtml(p.repo, p.liveUrl)}</div>
       <div class="project-meta-strip">
         <span>${escapeHtml(metaParts.join(' · '))}</span>
         <div style="margin-left:auto;display:flex;gap:3px;align-items:center;flex-wrap:wrap;max-width:100%;">
@@ -1520,6 +2224,13 @@ function bindProjectCardEvents(container) {
       upsertProjectEntry({ ...merged, status: merged.rawStatus || merged.status, pinned: !merged.pinned });
       await saveProjects(`${merged.pinned ? 'Unpin' : 'Pin'} project ${merged.name}`);
       renderAll();
+    });
+  });
+
+  container.querySelectorAll('[data-deploy-reload-self]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      forceReloadFreshBuild();
     });
   });
 }
@@ -5511,6 +6222,7 @@ function openCommandPalette() {
     { label: 'Go to Tasks', kind: 'Nav', run: () => setView('tasks') },
     { label: 'Go to Code Conversations', kind: 'Nav', run: () => setView('chats') },
     { label: 'New Task / Idea', kind: 'Action', run: () => openTaskModal(null) },
+    { label: 'Watch Recent Git Push Deployments', kind: 'Deploy', run: () => { boostDeployWatch(120000, 100); toast('Watching GitHub deployments for 2 min'); } },
     { label: 'New Code Conversation / Plan', kind: 'Action', run: () => openChatEditorModal(null) },
     { label: 'Pull Notes from TapDeck Space', kind: 'TapDeck', run: () => openTapDeckPullModal() },
     { label: 'Bulk Import Work Backlog', kind: 'Action', run: () => openBulkImportModal() },
@@ -5674,14 +6386,21 @@ function wireGlobalEvents() {
     closeMobileSidebar();
     openSettingsModal('github');
   });
+  document.getElementById('deployWatchPill')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openDeployWatchPopover(e.currentTarget);
+  });
   document.getElementById('syncStatusPill').addEventListener('click', () => openSettingsModal('github'));
   document.querySelectorAll('[data-quick-create]').forEach((btn) => {
     btn.addEventListener('click', () => openQuickCaptureModal({ mode: btn.dataset.quickCreate }));
   });
-  document.getElementById('mobileFabNewTaskBtn')?.addEventListener('click', () => openTaskModal(null));
-  document.getElementById('refreshAllBtn').addEventListener('click', () => {
-    toast('Refreshing GitHub data...');
-    loadAllData(true);
+  document.getElementById('mobileFabNewTaskBtn')?.addEventListener('click', () =>
+    openQuickCaptureModal({ mode: state.view === 'projects' ? 'project' : 'task' })
+  );
+  document.getElementById('refreshAllBtn').addEventListener('click', async () => {
+    toast('Refreshing GitHub data & deployments...');
+    await loadAllData(true);
+    pollDeployStatuses({ includeAll: true, silent: false });
   });
   document.getElementById('themeToggleBtn').addEventListener('click', toggleTheme);
 
@@ -5722,7 +6441,10 @@ function wireGlobalEvents() {
   document.getElementById('popoverScrim')?.addEventListener('click', closeGlobalPopover);
   document.getElementById('mobileSheetScrim')?.addEventListener('click', closeTaskDropdowns);
   window.addEventListener('click', closeTaskDropdowns);
-  window.addEventListener('resize', closeGlobalPopover);
+  window.addEventListener('resize', () => {
+    closeGlobalPopover();
+    updateTopbarDeployPill();
+  });
 
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -5761,8 +6483,15 @@ async function boot() {
   handleUrlParams();
 
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((reg) => {
+        state.deploy.swRegistration = reg;
+      })
+      .catch(() => {});
   }
+
+  startDeployWatcher();
 }
 
 boot();

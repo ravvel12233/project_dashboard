@@ -337,3 +337,286 @@ export async function createGitHubRepo({
     topics: Array.isArray(data.topics) ? data.topics : [],
   };
 }
+
+const ACTIVE_RUN_STATES = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
+const ACTIVE_DEPLOY_STATES = new Set(['queued', 'in_progress', 'pending']);
+const FAIL_STATES = new Set(['failure', 'error', 'timed_out', 'action_required', 'cancelled', 'startup_failure']);
+
+function isDeployLikeWorkflow(run) {
+  const hay = `${run?.name || ''} ${run?.path || ''}`;
+  return /pages|deploy|publish|build|release|vercel|netlify|cloudflare/i.test(hay);
+}
+
+function formatStageLabel(rawName) {
+  const clean = String(rawName || '').trim();
+  if (!clean) return '';
+  const low = clean.toLowerCase();
+  if (low === 'build') return 'Build';
+  if (low === 'deploy') return 'Deploy';
+  if (low === 'queued' || low === 'waiting' || low === 'requested') return 'Queued';
+  if (low === 'in_progress' || low === 'pending') return 'Building';
+  if (low === 'report-build-status') return 'Build Check';
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+/**
+ * Fetches live deployment pipeline status for a GitHub repository by combining:
+ * 1) GitHub Actions workflow runs (+ live jobs when active for `build -> deploy` stage)
+ * 2) GitHub Deployments & Deployment Statuses (GitHub Pages, Vercel, Netlify, Cloudflare Pages)
+ */
+export async function fetchRepoDeployStatus({ owner, repo, token = '' }) {
+  if (!owner || !repo) return null;
+  const headers = buildHeaders(token);
+  const base = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const repoKey = `${owner}/${repo}`.toLowerCase();
+
+  const [runsRes, deploysRes] = await Promise.all([
+    fetch(`${base}/actions/runs?per_page=6`, { headers, cache: 'no-store' }).catch(() => null),
+    fetch(`${base}/deployments?per_page=3`, { headers, cache: 'no-store' }).catch(() => null),
+  ]);
+
+  const rateRemaining =
+    runsRes?.headers?.get('x-ratelimit-remaining') ??
+    deploysRes?.headers?.get('x-ratelimit-remaining') ??
+    null;
+
+  if (
+    (runsRes?.status === 403 && runsRes.headers.get('x-ratelimit-remaining') === '0') ||
+    (deploysRes?.status === 403 && deploysRes.headers.get('x-ratelimit-remaining') === '0')
+  ) {
+    return {
+      repoKey,
+      owner,
+      repo,
+      state: 'idle',
+      rateLimited: true,
+      rateRemaining: '0',
+    };
+  }
+
+  let selectedRun = null;
+  if (runsRes && runsRes.ok) {
+    const runsData = await runsRes.json().catch(() => ({}));
+    const runs = Array.isArray(runsData.workflow_runs) ? runsData.workflow_runs : [];
+    const activeRuns = runs.filter((r) => ACTIVE_RUN_STATES.has(String(r.status || '').toLowerCase()));
+    selectedRun =
+      activeRuns.find(isDeployLikeWorkflow) ||
+      activeRuns[0] ||
+      runs.find(isDeployLikeWorkflow) ||
+      runs[0] ||
+      null;
+  }
+
+  let selectedDeploy = null;
+  let deployStatus = null;
+  if (deploysRes && deploysRes.ok) {
+    const deploys = await deploysRes.json().catch(() => []);
+    if (Array.isArray(deploys) && deploys.length > 0) {
+      selectedDeploy =
+        deploys.find((d) => /pages|prod/i.test(String(d.environment || ''))) || deploys[0];
+      if (selectedDeploy?.id) {
+        const stRes = await fetch(
+          `${base}/deployments/${selectedDeploy.id}/statuses?per_page=1`,
+          { headers, cache: 'no-store' }
+        ).catch(() => null);
+        if (stRes && stRes.ok) {
+          const stList = await stRes.json().catch(() => []);
+          deployStatus = Array.isArray(stList) && stList.length > 0 ? stList[0] : null;
+        }
+      }
+    }
+  }
+
+  const runStatus = String(selectedRun?.status || '').toLowerCase();
+  const runConclusion = String(selectedRun?.conclusion || '').toLowerCase();
+  const runIsActive = Boolean(selectedRun) && ACTIVE_RUN_STATES.has(runStatus);
+
+  const depState = String(deployStatus?.state || '').toLowerCase();
+  const depIsActive = Boolean(deployStatus) && ACTIVE_DEPLOY_STATES.has(depState);
+
+  let stages = [];
+  let activeStage = '';
+  if (selectedRun && runIsActive) {
+    const jobsRes = await fetch(`${base}/actions/runs/${selectedRun.id}/jobs?per_page=10`, {
+      headers,
+      cache: 'no-store',
+    }).catch(() => null);
+    if (jobsRes && jobsRes.ok) {
+      const jobsData = await jobsRes.json().catch(() => ({}));
+      const jobs = (Array.isArray(jobsData.jobs) ? jobsData.jobs : []).filter(
+        (j) => String(j.name || '').toLowerCase() !== 'report-build-status'
+      );
+      stages = jobs.map((j) => ({
+        name: formatStageLabel(j.name),
+        rawName: j.name || '',
+        status: String(j.status || '').toLowerCase(),
+        conclusion: String(j.conclusion || '').toLowerCase(),
+      }));
+      const runningJob =
+        stages.find((j) => j.status === 'in_progress') ||
+        stages.find((j) => j.status === 'queued' || j.status === 'waiting') ||
+        null;
+      activeStage = runningJob ? runningJob.name : formatStageLabel(runStatus);
+    }
+    if (!activeStage) activeStage = formatStageLabel(runStatus);
+  }
+
+  const envUrl = deployStatus?.environment_url || '';
+  const depLogUrl = deployStatus?.log_url || deployStatus?.target_url || '';
+
+  // Case 1: Actions workflow run is actively queued / building / deploying
+  if (runIsActive) {
+    return {
+      repoKey,
+      owner,
+      repo,
+      state: 'deploying',
+      rawStatus: runStatus,
+      stage: activeStage || 'Deploying',
+      stages,
+      source: 'actions',
+      workflowName: selectedRun.name || 'Actions',
+      environment: selectedDeploy?.environment || '',
+      runId: selectedRun.id,
+      deploymentId: selectedDeploy?.id || null,
+      headSha: String(selectedRun.head_sha || '').slice(0, 7),
+      commitTitle: String(selectedRun.display_title || selectedRun.head_commit?.message || '')
+        .split('\n')[0]
+        .trim(),
+      startedAt: selectedRun.run_started_at || selectedRun.created_at || new Date().toISOString(),
+      updatedAt: selectedRun.updated_at || selectedRun.created_at || new Date().toISOString(),
+      finishedAt: '',
+      logUrl: selectedRun.html_url || depLogUrl,
+      environmentUrl: envUrl,
+      versionId: `run:${selectedRun.id}`,
+      rateRemaining,
+      rateLimited: false,
+    };
+  }
+
+  // Case 2: External/Platform Deployment (Vercel, Netlify, Cloudflare Pages, etc.) is active
+  if (depIsActive) {
+    const depStage =
+      depState === 'queued'
+        ? 'Queued'
+        : selectedDeploy?.environment
+        ? `${formatStageLabel(selectedDeploy.environment)} · Deploying`
+        : 'Deploying';
+    return {
+      repoKey,
+      owner,
+      repo,
+      state: 'deploying',
+      rawStatus: depState,
+      stage: depStage,
+      stages: [],
+      source: 'deployment',
+      workflowName: selectedDeploy?.environment || 'Deployment',
+      environment: selectedDeploy?.environment || '',
+      runId: selectedRun?.id || null,
+      deploymentId: selectedDeploy?.id || null,
+      headSha: String(selectedDeploy?.sha || '').slice(0, 7),
+      commitTitle: String(deployStatus?.description || selectedDeploy?.description || '').trim(),
+      startedAt: selectedDeploy?.created_at || deployStatus?.created_at || new Date().toISOString(),
+      updatedAt: deployStatus?.updated_at || deployStatus?.created_at || new Date().toISOString(),
+      finishedAt: '',
+      logUrl: depLogUrl || selectedRun?.html_url || '',
+      environmentUrl: envUrl,
+      versionId: `dep:${selectedDeploy?.id || ''}`,
+      rateRemaining,
+      rateLimited: false,
+    };
+  }
+
+  // Case 3: Settled — pick the freshest completed signal (Actions run vs Deployment status)
+  const runTs = selectedRun ? Date.parse(selectedRun.updated_at || selectedRun.created_at || '') || 0 : 0;
+  const depTs = deployStatus ? Date.parse(deployStatus.updated_at || deployStatus.created_at || '') || 0 : 0;
+
+  if (!selectedRun && !deployStatus) {
+    return {
+      repoKey,
+      owner,
+      repo,
+      state: 'idle',
+      rawStatus: 'none',
+      stage: '',
+      stages: [],
+      source: 'none',
+      workflowName: '',
+      environment: '',
+      runId: null,
+      deploymentId: null,
+      headSha: '',
+      commitTitle: '',
+      startedAt: '',
+      updatedAt: '',
+      finishedAt: '',
+      logUrl: '',
+      environmentUrl: '',
+      versionId: '',
+      rateRemaining,
+      rateLimited: false,
+    };
+  }
+
+  // Prefer external deployment if it is strictly newer by >30s than Actions (e.g. Vercel/Netlify/CF without Actions)
+  const useDeployment = Boolean(deployStatus) && (!selectedRun || depTs > runTs + 30000);
+
+  if (useDeployment) {
+    const normState =
+      depState === 'success' ? 'live' : FAIL_STATES.has(depState) ? 'failed' : 'idle';
+    return {
+      repoKey,
+      owner,
+      repo,
+      state: normState,
+      rawStatus: depState,
+      stage: normState === 'live' ? 'Live' : normState === 'failed' ? 'Failed' : formatStageLabel(depState),
+      stages: [],
+      source: 'deployment',
+      workflowName: selectedDeploy?.environment || 'Deployment',
+      environment: selectedDeploy?.environment || '',
+      runId: selectedRun?.id || null,
+      deploymentId: selectedDeploy?.id || null,
+      headSha: String(selectedDeploy?.sha || '').slice(0, 7),
+      commitTitle: String(deployStatus?.description || selectedDeploy?.description || '').trim(),
+      startedAt: selectedDeploy?.created_at || '',
+      updatedAt: deployStatus?.updated_at || deployStatus?.created_at || '',
+      finishedAt: deployStatus?.updated_at || deployStatus?.created_at || '',
+      logUrl: depLogUrl || selectedRun?.html_url || '',
+      environmentUrl: envUrl,
+      versionId: `dep:${selectedDeploy?.id || ''}:${depState}`,
+      rateRemaining,
+      rateLimited: false,
+    };
+  }
+
+  const normState =
+    runConclusion === 'success' ? 'live' : FAIL_STATES.has(runConclusion) ? 'failed' : 'idle';
+  return {
+    repoKey,
+    owner,
+    repo,
+    state: normState,
+    rawStatus: runConclusion || runStatus,
+    stage: normState === 'live' ? 'Live' : normState === 'failed' ? 'Failed' : formatStageLabel(runConclusion || runStatus),
+    stages: [],
+    source: 'actions',
+    workflowName: selectedRun.name || 'Actions',
+    environment: selectedDeploy?.environment || '',
+    runId: selectedRun.id,
+    deploymentId: selectedDeploy?.id || null,
+    headSha: String(selectedRun.head_sha || '').slice(0, 7),
+    commitTitle: String(selectedRun.display_title || selectedRun.head_commit?.message || '')
+      .split('\n')[0]
+      .trim(),
+    startedAt: selectedRun.run_started_at || selectedRun.created_at || '',
+    updatedAt: selectedRun.updated_at || selectedRun.created_at || '',
+    finishedAt: selectedRun.updated_at || selectedRun.created_at || '',
+    logUrl: selectedRun.html_url || depLogUrl,
+    environmentUrl: envUrl,
+    versionId: `run:${selectedRun.id}:${runConclusion || runStatus}`,
+    rateRemaining,
+    rateLimited: false,
+  };
+}
