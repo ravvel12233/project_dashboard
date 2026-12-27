@@ -3,9 +3,11 @@ import {
   createGitHubRepo,
   deleteRepoFile,
   dispatchGitHubWorkflow,
+  fetchBranchVerifyRun,
   fetchGitHubRepos,
   fetchRepoDeployStatus,
   listRepoTreeRecursive,
+  mergeBranchIntoBase,
   readExternalRepoDataUrl,
   readExternalRepoFile,
   readRepoFile,
@@ -13,6 +15,8 @@ import {
   writeBinaryRepoFile,
   writeRepoFile,
 } from './modules/githubApi.js';
+import { executeAiTool, getAiToolDefinitions } from './modules/aiTools.js';
+import { OPENROUTER_MODELS, runOpenRouterAgentTurn } from './modules/openRouterClient.js';
 import {
   buildFrontmatter,
   escapeHtml,
@@ -136,8 +140,28 @@ const state = {
     loadedImages: {}, // repoPath -> dataUrl
     activeProjectFilter: '',
     otherProjectsExpanded: false,
-    activeDetailTab: 'transcript', // 'transcript' | 'artifacts' | 'materials'
+    activeDetailTab: 'transcript', // kept for mobile tab switching if needed
+    auxOpen: typeof window !== 'undefined' ? window.innerWidth >= 1240 : true,
+    auxTab: 'artifacts', // 'artifacts' | 'materials'
     activeFilePath: '',
+    repoFileCache: {}, // repoSlugLower -> [paths]
+    branchVerify: {}, // convId -> { status, htmlUrl, headSha, desktopImg, mobileImg, report, loading }
+    pendingProjectProposals: {}, // convId -> [{ name, description, isPrivate, status }]
+    composer: {
+      text: '',
+      model: '',
+      mode: 'agent', // 'agent' | 'plan'
+      activeSkills: [],
+      mentions: [], // [{ kind, label, path, id }]
+      pendingImages: [], // [{ name, dataUrl, base64, mimeType }]
+      streaming: false,
+      streamText: '',
+      streamThinking: '',
+      streamToolCalls: [],
+      streamStatus: '',
+      abortController: null,
+      popup: null, // { type: 'slash'|'mention', query: '' }
+    },
   },
   tapdeckSession: loadTapDeckSession(),
   tapdeckSnapshot: null,
@@ -5034,8 +5058,16 @@ async function createQuickTask({ title, kind = 'task', projectId = '', priority 
 }
 
 // ============================================================================
-// View 4: AI Conversations Full Workspace (Step 6) + Right AI Chats Side Panel
+// View 4: AI Conversations Antigravity Studio (Phases 2 + 3) + Right AI Panel
 // ============================================================================
+const AI_SLASH_COMMANDS = [
+  { cmd: '/plan', desc: 'Switch to Plan Only mode & draft an implementation plan artifact', mode: 'plan', prefix: '/plan ' },
+  { cmd: '/review', desc: 'Audit files in this project for bugs, edge cases, and polish', mode: 'plan', prefix: 'Review the bound repository files and summarize any bugs or improvements: ' },
+  { cmd: '/fix', desc: 'Investigate an issue and commit a verified fix to a preview branch', mode: 'agent', prefix: 'Investigate and fix this issue on a preview branch: ' },
+  { cmd: '/compact', desc: 'Summarize this conversation into a clean milestone artifact', mode: 'plan', prefix: 'Summarize our progress, key decisions, and open next steps into a compact artifact named milestone_summary.md.' },
+  { cmd: '/new-project', desc: 'Propose creating a new GitHub repository & project folder', mode: 'agent', prefix: 'Propose a new GitHub repository for: ' },
+];
+
 function getFilteredChats(query, status = 'all') {
   const q = String(query || '').trim().toLowerCase();
   const activeProj = state.aiRepo.activeProjectFilter || state.scopeProjectId || '';
@@ -5069,9 +5101,855 @@ function buildExecutionPromptForChat(chat, body) {
     .join('\n');
 }
 
-function renderAiTurnsHtml(turns) {
+function enhanceCodeCopyButtons(root) {
+  if (!root) return;
+  root.querySelectorAll('pre.md-code').forEach((pre) => {
+    if (pre.parentElement?.classList.contains('md-code-wrap')) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'md-code-wrap';
+    pre.parentNode.insertBefore(wrap, pre);
+    wrap.appendChild(pre);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'md-code-copy-btn';
+    btn.textContent = 'Copy';
+    btn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(pre.textContent || '');
+        btn.textContent = 'Copied ✓';
+        setTimeout(() => (btn.textContent = 'Copy'), 1500);
+      } catch {
+        toast('Could not copy code block', 'err');
+      }
+    });
+    wrap.appendChild(btn);
+  });
+}
+
+function getBoundRepoOwnerAndName(conv) {
+  if (!conv) return { owner: '', repo: '', branch: 'main' };
+  const slug = String(conv.repo || '').trim();
+  if (slug.includes('/')) {
+    const [owner, repo] = slug.split('/');
+    const matched = getMergedProjects().find((p) => String(p.repo || '').toLowerCase() === slug.toLowerCase());
+    return { owner, repo, branch: matched?.defaultBranch || 'main' };
+  }
+  if (conv.project && conv.project !== '_general') {
+    const matched = getMergedProjects().find((p) => p.id.toLowerCase() === String(conv.project).toLowerCase());
+    if (matched?.repo?.includes('/')) {
+      const [owner, repo] = matched.repo.split('/');
+      return { owner, repo, branch: matched.defaultBranch || 'main' };
+    }
+    return { owner: state.settings.owner || 'ravvel12233', repo: conv.project, branch: 'main' };
+  }
+  return { owner: '', repo: '', branch: 'main' };
+}
+
+async function loadRepoFilesForMentions(conv) {
+  const { owner, repo, branch } = getBoundRepoOwnerAndName(conv);
+  if (!owner || !repo) return [];
+  const key = `${owner}/${repo}`.toLowerCase();
+  if (state.aiRepo.repoFileCache[key]) return state.aiRepo.repoFileCache[key];
+  try {
+    const blobs = await listRepoTreeRecursive({
+      owner,
+      repo,
+      branch: conv.branch || branch || 'main',
+      token: state.settings.token || '',
+    });
+    const paths = blobs.map((b) => b.path).slice(0, 300);
+    state.aiRepo.repoFileCache[key] = paths;
+    return paths;
+  } catch {
+    return [];
+  }
+}
+
+async function buildAiSystemPrompt({ conv, projectMeta, activeSkills = [], mentions = [], planOnly = false }) {
+  const { owner, repo, branch } = getBoundRepoOwnerAndName(conv);
+  const protectedLock = isRepoProtected(conv.project) || isRepoProtected(conv.repo);
+  const sections = [
+    `You are an AI engineering assistant inside Project Dashboard — AI Conversations (Antigravity-style workspace).`,
+    `Bound project: "${conv.project || '_general'}"${owner && repo ? ` (GitHub repo: ${owner}/${repo}, base branch: ${branch})` : ' (no code repository bound)'}.`,
+    `Active mode: ${planOnly ? 'PLAN ONLY (read-only; do NOT attempt code edits — write plans as Markdown artifacts via write_artifact)' : 'AGENT (can read repo files, write artifacts, create tasks, and propose atomic code edits onto a safe preview branch ai/<slug> — never main directly)'}.`,
+    protectedLock
+      ? `CRITICAL PROTECTION LOCK: "${conv.project}" is marked PROTECTED READ-ONLY. Never attempt code modifications on it.`
+      : '',
+    `Hard scope rule: Only inspect/edit the bound repository (${owner && repo ? `${owner}/${repo}` : 'none'}), this conversation's artifacts, and its linked work tasks.`,
+  ].filter(Boolean);
+
+  // 1. Global Rules (_global/rules/*)
+  const rules = state.aiRepo.global?.rules || [];
+  for (const r of rules.slice(0, 3)) {
+    const txt = await loadAiRepoTextFile(r.path);
+    if (txt && !txt.startsWith('_Unable')) {
+      sections.push(`\n## Global Rule: ${r.name}\n${txt.slice(0, 3500)}`);
+    }
+  }
+
+  // 2. Active Global Skills (_global/skills/*)
+  const allSkills = state.aiRepo.global?.skills || [];
+  for (const skId of activeSkills) {
+    const sk = allSkills.find((s) => s.id === skId);
+    if (!sk) continue;
+    const txt = await loadAiRepoTextFile(sk.path);
+    if (txt && !txt.startsWith('_Unable')) {
+      sections.push(`\n## Active Skill: ${sk.name}\n${txt.slice(0, 4500)}`);
+    }
+  }
+
+  // 3. Project-Global Materials (projects/<proj>/_materials/*)
+  const mats = (projectMeta?.materials || []).filter((m) => m.name.endsWith('.md')).slice(0, 4);
+  for (const m of mats) {
+    const txt = await loadAiRepoTextFile(m.path);
+    if (txt && !txt.startsWith('_Unable')) {
+      sections.push(`\n## Project Material (${m.name})\n${txt.slice(0, 4500)}`);
+    }
+  }
+
+  // 4. Explicit @Mentions attached to this message
+  for (const mn of mentions) {
+    if (mn.kind === 'file' && owner && repo) {
+      try {
+        const res = await readExternalRepoFile({
+          owner,
+          repo,
+          branch: conv.branch || branch || 'main',
+          path: mn.path,
+          token: state.settings.token || '',
+        });
+        sections.push(`\n## Mentioned File: @${mn.path}\n\`\`\`\n${res.content.slice(0, 12000)}\n\`\`\``);
+      } catch {
+        sections.push(`\n## Mentioned File: @${mn.path} (could not read)`);
+      }
+    } else if (mn.kind === 'material' && mn.path) {
+      const txt = await loadAiRepoTextFile(mn.path);
+      sections.push(`\n## Mentioned Material: @${mn.label}\n${txt.slice(0, 6000)}`);
+    } else if (mn.kind === 'task') {
+      const taskObj = (state.tasksDoc.items || []).find((t) => t.id === mn.id);
+      if (taskObj) {
+        sections.push(
+          `\n## Mentioned Work Task: ${taskObj.title}\nStatus: ${getTaskStatusLabel(getTaskStatusKey(taskObj))} | Priority: ${taskObj.priority || 'none'} | Due: ${formatDue(taskObj) || 'none'}\nNotes: ${taskObj.notes || '(none)'}`
+        );
+      }
+    } else if (mn.kind === 'chat') {
+      const otherConv = (state.aiRepo.conversations || []).find((c) => c.id === mn.id);
+      if (otherConv) {
+        sections.push(`\n## Mentioned Conversation: ${otherConv.title}\nSummary: ${otherConv.summary || otherConv.folderPath}`);
+      }
+    }
+  }
+
+  return sections.join('\n');
+}
+
+function getVerifyShotsBranchName(previewBranch) {
+  return `verify-shots/${String(previewBranch || '').replace(/[^a-zA-Z0-9._-]/g, '-')}`;
+}
+
+let branchVerifyTimers = {};
+
+async function checkBranchCloudVerify(conv, silent = false) {
+  if (!conv || !conv.branch) return;
+  const { owner, repo } = getBoundRepoOwnerAndName(conv);
+  if (!owner || !repo) return;
+
+  const existing = state.aiRepo.branchVerify[conv.id] || {};
+  state.aiRepo.branchVerify[conv.id] = { ...existing, loading: true };
+  if (!silent && state.view === 'chats') renderAll();
+
+  const run = await fetchBranchVerifyRun({
+    owner,
+    repo,
+    branch: conv.branch,
+    workflowFile: 'verify-ui.yml',
+    token: state.settings.token || '',
+  });
+
+  if (!run) {
+    state.aiRepo.branchVerify[conv.id] = {
+      status: 'pending',
+      htmlUrl: '',
+      headSha: '',
+      desktopImg: existing.desktopImg || '',
+      mobileImg: existing.mobileImg || '',
+      report: existing.report || null,
+      loading: false,
+    };
+    if (state.view === 'chats') renderAll();
+    return;
+  }
+
+  let desktopImg = existing.desktopImg || '';
+  let mobileImg = existing.mobileImg || '';
+  let report = existing.report || null;
+
+  if (run.status === 'passed' || run.status === 'failed') {
+    const shotBranch = getVerifyShotsBranchName(conv.branch);
+    const token = state.settings.token || '';
+    const [dImg, mImg, repRes] = await Promise.all([
+      readExternalRepoDataUrl({ owner, repo, branch: shotBranch, path: 'desktop-verify.png', token }).catch(() => ''),
+      readExternalRepoDataUrl({ owner, repo, branch: shotBranch, path: 'mobile-verify.png', token }).catch(() => ''),
+      readExternalRepoFile({ owner, repo, branch: shotBranch, path: 'report.json', token }).catch(() => null),
+    ]);
+    if (dImg) desktopImg = dImg;
+    if (mImg) mobileImg = mImg;
+    if (repRes?.content) {
+      try {
+        report = JSON.parse(repRes.content);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  state.aiRepo.branchVerify[conv.id] = {
+    status: run.status,
+    htmlUrl: run.htmlUrl,
+    headSha: run.headSha,
+    desktopImg,
+    mobileImg,
+    report,
+    loading: false,
+  };
+  if (state.view === 'chats') renderAll();
+
+  if (branchVerifyTimers[conv.id]) {
+    clearTimeout(branchVerifyTimers[conv.id]);
+    delete branchVerifyTimers[conv.id];
+  }
+  if (run.status === 'running') {
+    branchVerifyTimers[conv.id] = setTimeout(() => {
+      if (conv.branch && state.selectedChatId === conv.id) {
+        checkBranchCloudVerify(conv, true);
+      }
+    }, 8000);
+  }
+}
+
+async function mergeConversationBranchToMain(conv) {
+  if (!conv || !conv.branch) return;
+  const { owner, repo, branch: baseBranch } = getBoundRepoOwnerAndName(conv);
+  if (!owner || !repo) return;
+  if (isRepoProtected(repo) || isRepoProtected(`${owner}/${repo}`)) {
+    toast(`Blocked: ${repo} is in Protected Read-Only Repositories.`, 'err');
+    return;
+  }
+  if (!state.settings.token) {
+    toast('Add your Fine-Grained GitHub PAT in Settings to merge.', 'err');
+    openSettingsModal('github');
+    return;
+  }
+  const ok = window.confirm(`Merge preview branch "${conv.branch}" into "${baseBranch}" on ${owner}/${repo}?`);
+  if (!ok) return;
+
+  try {
+    await mergeBranchIntoBase({
+      owner,
+      repo,
+      head: conv.branch,
+      base: baseBranch || 'main',
+      commitMessage: `Merge ${conv.branch} (${conv.title}) via AI Conversations`,
+      deleteHead: true,
+      token: state.settings.token,
+    });
+    const mergedBranch = conv.branch;
+    conv.branch = '';
+    conv.prUrl = '';
+    conv.status = 'executed';
+    conv.updated = new Date().toISOString();
+    delete state.aiRepo.branchVerify[conv.id];
+    await persistAiConversationState(conv, `Mark merged: ${mergedBranch}`);
+    renderAll();
+    boostDeployWatch(120000, 2000);
+    toast(`Merged ${mergedBranch} into ${baseBranch} — watching live deploy!`, 'ok');
+  } catch (err) {
+    toast(`Merge failed: ${err.message}`, 'err');
+  }
+}
+
+async function persistAiConversationState(conv, commitMessage, extraFiles = []) {
+  const cfg = getAiRepoConfig();
+  const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [], markdown: '', meta: conv };
+  const turns = loaded.turns || [];
+  const mdStr = renderTurnsToMarkdownMirror(conv, turns);
+  const jsonlStr = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
+  const nowIso = conv.updated || new Date().toISOString();
+
+  state.aiRepo.loadedTranscripts[conv.id] = { turns, markdown: mdStr, meta: conv };
+  state.chatBodies[conv.path] = { raw: mdStr, meta: conv, body: mdStr };
+
+  const idx = (state.aiRepo.conversations || []).findIndex((c) => c.id === conv.id);
+  if (idx >= 0) state.aiRepo.conversations[idx] = conv;
+  else state.aiRepo.conversations = [conv, ...(state.aiRepo.conversations || [])];
+  syncChatsIndexFromAiRepo();
+
+  if (!cfg.token || conv.repoSource !== 'ai-repo') {
+    saveLocalDrafts();
+    return false;
+  }
+
+  const metaPayload = {
+    id: conv.id,
+    title: conv.title,
+    project: conv.project,
+    repo: conv.repo,
+    status: conv.status,
+    model: conv.model,
+    tags: conv.tags || [],
+    pinned: Boolean(conv.pinned),
+    archived: Boolean(conv.archived),
+    antigravityId: conv.antigravityId || '',
+    branch: conv.branch || '',
+    prUrl: conv.prUrl || '',
+    turnCount: turns.length,
+    summary: conv.summary || '',
+    created: conv.created || nowIso,
+    updated: nowIso,
+  };
+
+  await commitMultipleFiles({
+    owner: cfg.owner,
+    repo: cfg.repo,
+    branch: cfg.branch,
+    files: [
+      ...extraFiles,
+      { path: conv.transcriptPath || `${conv.folderPath}/transcript.jsonl`, content: jsonlStr },
+      { path: conv.markdownPath || `${conv.folderPath}/conversation.md`, content: mdStr },
+      { path: conv.metaPath || `${conv.folderPath}/meta.json`, content: JSON.stringify(metaPayload, null, 2) + '\n' },
+      { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
+    ],
+    message: commitMessage || `Update AI conversation: ${conv.title}`,
+    token: cfg.token,
+  });
+  return true;
+}
+
+async function promoteArtifactToProjectMaterials(conv, artifact) {
+  if (!conv || !artifact) return;
+  const content = await loadAiRepoTextFile(artifact.path);
+  if (!content || content.startsWith('_Unable')) {
+    toast('Could not load artifact content to promote.', 'err');
+    return;
+  }
+  const projId = conv.project || '_general';
+  const targetPath = `projects/${projId}/_materials/${artifact.name}`;
+  let projObj = (state.aiRepo.projects || []).find((p) => String(p.id || '').toLowerCase() === projId.toLowerCase());
+  if (!projObj) {
+    projObj = {
+      id: projId,
+      name: projId,
+      repo: conv.repo || '',
+      protected: isRepoProtected(projId),
+      defaultModel: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
+      notes: '',
+      folderPath: `projects/${projId}`,
+      materials: [],
+      conversationCount: 1,
+      lastUpdated: new Date().toISOString(),
+    };
+    state.aiRepo.projects = [projObj, ...(state.aiRepo.projects || [])];
+  }
+  if (!projObj.materials.some((m) => m.path === targetPath)) {
+    projObj.materials.push({ name: artifact.name, path: targetPath, size: content.length });
+  }
+  state.aiRepo.loadedFiles[targetPath] = content;
+
+  const cfg = getAiRepoConfig();
+  if (cfg.token) {
+    try {
+      await commitMultipleFiles({
+        owner: cfg.owner,
+        repo: cfg.repo,
+        branch: cfg.branch,
+        files: [
+          { path: targetPath, content },
+          { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
+        ],
+        message: `Promote ${artifact.name} to ${projId} project materials`,
+        token: cfg.token,
+      });
+      toast(`Promoted ${artifact.name} to ${projId} Project Materials!`, 'ok');
+    } catch (err) {
+      toast(`Promote failed: ${err.message}`, 'err');
+    }
+  } else {
+    saveLocalDrafts();
+    toast('Promoted locally (connect GitHub PAT to commit)', 'ok');
+  }
+  renderAll();
+}
+
+function openAddMaterialOrSkillModal(kind, projectId = '') {
+  const isSkill = kind === 'skill';
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>${isSkill ? 'New Global Skill (SKILL.md)' : `New Project Material (${escapeHtml(projectId || '_general')})`}</h3>
+      <button type="button" class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <form id="aiAddMatForm" class="form-grid">
+      <div class="form-field full">
+        <label>${isSkill ? 'Skill Slug Name' : 'Filename (.md)'}</label>
+        <input type="text" class="glass-input" name="name" required placeholder="${isSkill ? 'e.g. design-audit' : 'e.g. api-spec.md'}" />
+      </div>
+      ${
+        isSkill
+          ? `<div class="form-field full">
+              <label>Short Description</label>
+              <input type="text" class="glass-input" name="desc" placeholder="When and how models should apply this skill..." />
+            </div>`
+          : ''
+      }
+      <div class="form-field full">
+        <label>Markdown Content</label>
+        <textarea class="glass-textarea mono" name="content" required placeholder="# Instructions / Context&#10;&#10;- Rule 1&#10;- Rule 2"></textarea>
+      </div>
+      <div class="modal-footer full" style="grid-column:1/-1;">
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary btn-sm">Save &amp; Commit</button>
+      </div>
+    </form>
+  `);
+
+  card.querySelector('#aiAddMatForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const rawName = String(fd.get('name') || '').trim();
+    const rawContent = String(fd.get('content') || '').trim();
+    const desc = String(fd.get('desc') || '').trim();
+    const cfg = getAiRepoConfig();
+    closeModal();
+
+    if (isSkill) {
+      const slug = slugify(rawName);
+      const path = `_global/skills/${slug}/SKILL.md`;
+      const fullMd = `---\nname: ${slug}\ndescription: ${desc || slug}\n---\n\n${rawContent}\n`;
+      state.aiRepo.global = state.aiRepo.global || { rules: [], skills: [] };
+      const existing = state.aiRepo.global.skills.find((s) => s.id === slug);
+      if (existing) {
+        existing.description = desc || slug;
+      } else {
+        state.aiRepo.global.skills.push({ id: slug, name: slug, description: desc || slug, path });
+      }
+      state.aiRepo.loadedFiles[path] = fullMd;
+      if (cfg.token) {
+        try {
+          await commitMultipleFiles({
+            owner: cfg.owner,
+            repo: cfg.repo,
+            branch: cfg.branch,
+            files: [
+              { path, content: fullMd },
+              { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
+            ],
+            message: `Add global skill: ${slug}`,
+            token: cfg.token,
+          });
+          toast(`Committed global skill "${slug}" to ${cfg.owner}/${cfg.repo}`, 'ok');
+        } catch (err) {
+          toast(`Skill commit failed: ${err.message}`, 'err');
+        }
+      } else {
+        saveLocalDrafts();
+        toast('Saved skill locally', 'ok');
+      }
+    } else {
+      let fname = rawName.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+      if (!fname.toLowerCase().endsWith('.md')) fname += '.md';
+      const projId = projectId || '_general';
+      const path = `projects/${projId}/_materials/${fname}`;
+      let projObj = (state.aiRepo.projects || []).find((p) => String(p.id || '').toLowerCase() === projId.toLowerCase());
+      if (!projObj) {
+        projObj = {
+          id: projId,
+          name: projId,
+          repo: projId === '_general' ? '' : `${cfg.owner}/${projId}`,
+          protected: isRepoProtected(projId),
+          defaultModel: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
+          notes: '',
+          folderPath: `projects/${projId}`,
+          materials: [],
+          conversationCount: 0,
+          lastUpdated: new Date().toISOString(),
+        };
+        state.aiRepo.projects = [projObj, ...(state.aiRepo.projects || [])];
+      }
+      if (!projObj.materials.some((m) => m.path === path)) {
+        projObj.materials.push({ name: fname, path, size: rawContent.length });
+      }
+      state.aiRepo.loadedFiles[path] = rawContent + '\n';
+      if (cfg.token) {
+        try {
+          await commitMultipleFiles({
+            owner: cfg.owner,
+            repo: cfg.repo,
+            branch: cfg.branch,
+            files: [
+              { path, content: rawContent + '\n' },
+              { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
+            ],
+            message: `Add project material ${fname} to ${projId}`,
+            token: cfg.token,
+          });
+          toast(`Committed material "${fname}" to ${projId}`, 'ok');
+        } catch (err) {
+          toast(`Material commit failed: ${err.message}`, 'err');
+        }
+      } else {
+        saveLocalDrafts();
+        toast('Saved material locally', 'ok');
+      }
+    }
+    renderAll();
+  });
+}
+
+async function approveProposedNewProject(conv, proposal) {
+  if (!state.settings.token) {
+    toast('Add your Fine-Grained GitHub PAT in Settings first.', 'err');
+    openSettingsModal('github');
+    return;
+  }
+  try {
+    const created = await createGitHubRepo({
+      name: proposal.name,
+      description: proposal.description || '',
+      isPrivate: proposal.isPrivate !== false,
+      autoInit: true,
+      token: state.settings.token,
+    });
+    state.liveRepos = [created, ...(state.liveRepos || []).filter((r) => r.id.toLowerCase() !== created.id.toLowerCase())];
+    upsertProjectEntry({
+      id: created.id,
+      name: created.name,
+      title: created.name,
+      repo: created.fullName,
+      status: 'active',
+      pinned: true,
+      notes: created.description || '',
+      tags: [],
+    });
+    await saveProjects(`Add new project ${created.name} via AI conversation`);
+
+    const cfg = getAiRepoConfig();
+    const newProjEntry = {
+      id: created.name,
+      name: created.name,
+      repo: created.fullName,
+      protected: false,
+      defaultModel: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
+      notes: created.description || '',
+      folderPath: `projects/${created.name}`,
+      materials: [{ name: 'README.md', path: `projects/${created.name}/_materials/README.md`, size: 0 }],
+      conversationCount: 0,
+      lastUpdated: new Date().toISOString(),
+    };
+    state.aiRepo.projects = [newProjEntry, ...(state.aiRepo.projects || [])];
+    await commitMultipleFiles({
+      owner: cfg.owner,
+      repo: cfg.repo,
+      branch: cfg.branch,
+      files: [
+        {
+          path: `projects/${created.name}/_project.json`,
+          content: JSON.stringify(
+            {
+              id: newProjEntry.id,
+              name: newProjEntry.name,
+              repo: newProjEntry.repo,
+              protected: false,
+              defaultModel: newProjEntry.defaultModel,
+              notes: newProjEntry.notes,
+            },
+            null,
+            2
+          ) + '\n',
+        },
+        {
+          path: `projects/${created.name}/_materials/README.md`,
+          content: `# ${created.name} — Project Materials\n\n${created.description || 'Shared project context.'}\n`,
+        },
+        { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
+      ],
+      message: `Scaffold project folder ${created.name}`,
+      token: cfg.token,
+    });
+
+    proposal.status = 'created';
+    proposal.htmlUrl = created.htmlUrl;
+    renderAll();
+    toast(`Created GitHub repo ${created.fullName} & project folder!`, 'ok');
+  } catch (err) {
+    toast(`Repo creation failed: ${err.message}`, 'err');
+  }
+}
+
+function updateStreamingBubbleInDom() {
+  const el = document.getElementById('aiStreamingTurn');
+  if (!el) return;
+  const comp = state.aiRepo.composer;
+  const statusEl = el.querySelector('[data-stream-status]');
+  if (statusEl) statusEl.textContent = comp.streamStatus || 'Streaming…';
+
+  const thinkWrap = el.querySelector('[data-stream-thinking]');
+  if (thinkWrap) {
+    if (comp.streamThinking) {
+      thinkWrap.classList.remove('hidden');
+      const body = thinkWrap.querySelector('.ai-turn-details-body');
+      if (body) body.textContent = comp.streamThinking;
+    } else {
+      thinkWrap.classList.add('hidden');
+    }
+  }
+
+  const toolsWrap = el.querySelector('[data-stream-tools]');
+  if (toolsWrap) {
+    if (comp.streamToolCalls.length) {
+      toolsWrap.classList.remove('hidden');
+      const chips = toolsWrap.querySelector('.ai-tool-chips');
+      if (chips) {
+        chips.innerHTML = comp.streamToolCalls
+          .map((tc) => {
+            const sym = tc.status === 'running' ? '⟳' : tc.status === 'error' ? '✕' : '✓';
+            return `<span class="muted-chip">${sym} ${escapeHtml(tc.name)}${tc.summary ? `: ${escapeHtml(tc.summary.slice(0, 34))}` : ''}</span>`;
+          })
+          .join('');
+      }
+    } else {
+      toolsWrap.classList.add('hidden');
+    }
+  }
+
+  const bodyEl = el.querySelector('[data-stream-body]');
+  if (bodyEl) {
+    bodyEl.innerHTML = comp.streamText ? renderMarkdown(comp.streamText) : '<p style="color:var(--text-muted);">Waiting for model…</p>';
+  }
+
+  const scroller = document.getElementById('aiTurnsScroll');
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+}
+
+async function sendLiveAiConversationMessage(conv, overrideText = null) {
+  const comp = state.aiRepo.composer;
+  if (comp.streaming) return;
+  const text = String(overrideText !== null ? overrideText : comp.text || '').trim();
+  const images = [...(comp.pendingImages || [])];
+  if (!text && !images.length) return;
+
+  await ensureChatLoaded(conv.id);
+  const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [], markdown: '', meta: conv };
+  const historyBeforeSend = [...(loaded.turns || [])];
+  const nowIso = new Date().toISOString();
+
+  // Prepare image files for atomic commit into attachments/
+  const extraFiles = [];
+  const attNames = [];
+  for (const img of images) {
+    const safeName = img.name || `img_${Date.now()}.png`;
+    const attPath = `${conv.folderPath}/attachments/${safeName}`;
+    attNames.push(safeName);
+    extraFiles.push({ path: attPath, content: img.base64, encoding: 'base64' });
+    state.aiRepo.loadedImages[attPath] = img.dataUrl;
+    if (!conv.attachments.some((a) => a.path === attPath)) {
+      conv.attachments.push({ name: safeName, path: attPath, size: Math.round((img.base64.length * 3) / 4) });
+    }
+  }
+
+  // Append user turn immediately
+  const userTurn = {
+    id: `turn_${historyBeforeSend.length + 1}`,
+    role: 'user',
+    timestamp: nowIso,
+    text: text || '(Image attachment)',
+    attachments: attNames,
+  };
+  loaded.turns = [...historyBeforeSend, userTurn];
+  conv.turnCount = loaded.turns.length;
+  conv.updated = nowIso;
+  if (!conv.summary) conv.summary = (text || 'Image attachment').slice(0, 140);
+
+  const selectedModel = comp.model || conv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
+  conv.model = selectedModel;
+  const planOnly = comp.mode === 'plan';
+  const mentionsSnapshot = [...(comp.mentions || [])];
+  const skillsSnapshot = [...(comp.activeSkills || [])];
+
+  // Reset composer inputs
+  comp.text = '';
+  comp.mentions = [];
+  comp.pendingImages = [];
+  comp.popup = null;
+
+  const orKey = (state.settings.openRouterKey || '').trim();
+
+  // If no OpenRouter API key is configured yet, save note/turn cleanly to GitHub & guide user
+  if (!orKey) {
+    renderAll();
+    try {
+      await persistAiConversationState(conv, `Append turn to ${conv.title}`, extraFiles);
+      toast('Saved turn to GitHub (add OpenRouter key in Settings → AI Conversations for live AI replies)', 'ok', {
+        actionLabel: 'Add Key',
+        onAction: () => openSettingsModal('ai'),
+        duration: 7000,
+      });
+    } catch (err) {
+      toast(`Commit failed: ${err.message}`, 'err');
+    }
+    renderAll();
+    return;
+  }
+
+  // Live OpenRouter Streaming Agent Turn!
+  const abortCtrl = new AbortController();
+  comp.streaming = true;
+  comp.streamText = '';
+  comp.streamThinking = '';
+  comp.streamToolCalls = [];
+  comp.streamStatus = 'Preparing context…';
+  comp.abortController = abortCtrl;
+  renderAll();
+  const scroller = document.getElementById('aiTurnsScroll');
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+
+  const { owner: boundOwner, repo: boundRepo, branch: boundBranch } = getBoundRepoOwnerAndName(conv);
+  const grouped = getAiProjectsGrouped();
+  const projectMeta = grouped.all.find(
+    (p) => String(p.id || '').toLowerCase() === String(conv.project || '').toLowerCase()
+  );
+  const protectedLock = isRepoProtected(conv.project) || isRepoProtected(conv.repo);
+  const toolCtx = {
+    boundProject: conv.project || '_general',
+    boundRepoOwner: boundOwner,
+    boundRepoName: boundRepo,
+    boundBranch: boundBranch || 'main',
+    previewBranch: conv.branch || `ai/${conv.slug || slugify(conv.title)}`,
+    activePreviewBranch: conv.branch || '',
+    convSlug: conv.slug || slugify(conv.title),
+    convTitle: conv.title,
+    planOnly,
+    isProtected: protectedLock,
+    token: state.settings.token || '',
+    onCodeEdits: async (effect) => {
+      conv.branch = effect.branch;
+      if (effect.prUrl) conv.prUrl = effect.prUrl;
+      conv.status = 'active';
+    },
+    onWriteArtifact: async ({ filename, content }) => {
+      const artPath = `${conv.folderPath}/artifacts/${filename}`;
+      extraFiles.push({ path: artPath, content: content + '\n' });
+      state.aiRepo.loadedFiles[artPath] = content + '\n';
+      if (!conv.artifacts.some((a) => a.path === artPath)) {
+        conv.artifacts.push({ name: filename, path: artPath, size: content.length });
+      }
+      state.aiRepo.auxOpen = true;
+      state.aiRepo.auxTab = 'artifacts';
+      state.aiRepo.activeFilePath = artPath;
+      return { path: artPath, filename };
+    },
+    onCreateTask: async (taskPayload) => {
+      return createQuickTask({
+        ...taskPayload,
+        projectId: conv.project === '_general' ? '' : conv.project || '',
+      });
+    },
+    onProposeNewProject: (proposal) => {
+      const list = state.aiRepo.pendingProjectProposals[conv.id] || [];
+      list.push({ ...proposal, status: 'pending' });
+      state.aiRepo.pendingProjectProposals[conv.id] = list;
+    },
+  };
+
+  try {
+    const systemPrompt = await buildAiSystemPrompt({
+      conv,
+      projectMeta,
+      activeSkills: skillsSnapshot,
+      mentions: mentionsSnapshot,
+      planOnly,
+    });
+    const tools = getAiToolDefinitions({
+      planOnly,
+      hasCodeRepo: Boolean(boundOwner && boundRepo),
+      isProtected: protectedLock,
+    });
+
+    const result = await runOpenRouterAgentTurn({
+      apiKey: orKey,
+      model: selectedModel,
+      systemPrompt,
+      historyTurns: historyBeforeSend,
+      userMessage: text,
+      userImages: images,
+      tools,
+      signal: abortCtrl.signal,
+      onToolExecute: (name, args) => executeAiTool(name, args, toolCtx),
+      onStreamUpdate: ({ text: sText, thinking: sThink, toolCalls: sTools, statusLabel }) => {
+        comp.streamText = sText;
+        comp.streamThinking = sThink;
+        comp.streamToolCalls = sTools;
+        comp.streamStatus = statusLabel;
+        updateStreamingBubbleInDom();
+      },
+    });
+
+    const assistantTurn = {
+      id: `turn_${loaded.turns.length + 1}`,
+      role: 'assistant',
+      timestamp: new Date().toISOString(),
+      model: result.model || selectedModel,
+      text: result.text,
+      thinking: result.thinking || '',
+      toolCalls: (result.toolCalls || []).map((tc) => ({ name: tc.name, summary: tc.summary })),
+    };
+    loaded.turns = [...loaded.turns, assistantTurn];
+    conv.turnCount = loaded.turns.length;
+    conv.updated = assistantTurn.timestamp;
+
+    comp.streaming = false;
+    comp.abortController = null;
+    renderAll();
+
+    try {
+      await persistAiConversationState(conv, `Chat turn (${selectedModel}): ${conv.title}`, extraFiles);
+      toast(`Synced turn to ${getAiRepoConfig().owner}/${getAiRepoConfig().repo}`, 'ok');
+    } catch (commitErr) {
+      toast(`Reply generated, GitHub save failed: ${commitErr.message}`, 'err');
+    }
+
+    if (conv.branch) {
+      setTimeout(() => checkBranchCloudVerify(conv, true), 4000);
+    }
+  } catch (err) {
+    comp.streaming = false;
+    comp.abortController = null;
+    if (err.name === 'AbortError') {
+      if (comp.streamText.trim()) {
+        loaded.turns = [
+          ...loaded.turns,
+          {
+            id: `turn_${loaded.turns.length + 1}`,
+            role: 'assistant',
+            timestamp: new Date().toISOString(),
+            model: selectedModel,
+            text: comp.streamText.trim() + '\n\n_(Stopped)_',
+            thinking: comp.streamThinking || '',
+            toolCalls: comp.streamToolCalls.map((tc) => ({ name: tc.name, summary: tc.summary })),
+          },
+        ];
+        conv.turnCount = loaded.turns.length;
+      }
+      toast('Stopped streaming', 'ok');
+    } else {
+      toast(`OpenRouter error: ${err.message}`, 'err');
+    }
+    await persistAiConversationState(conv, `Save turn: ${conv.title}`, extraFiles).catch(() => {});
+    renderAll();
+  }
+}
+
+function renderAiTurnsHtml(turns, conv) {
   if (!turns || !turns.length) {
-    return '<div class="empty-state">No turns recorded in this conversation yet. Append a message below to commit turn 1.</div>';
+    return '<div class="empty-state">No turns in this conversation yet. Type a prompt below (or try <code>/plan</code> or <code>@</code> to attach repo files).</div>';
   }
   return turns
     .map((t) => {
@@ -5101,7 +5979,7 @@ function renderAiTurnsHtml(turns) {
                     ${tools
                       .map(
                         (tc) =>
-                          `<span class="muted-chip" title="${escapeHtml(tc.summary || tc.name)}">${escapeHtml(tc.name)}${
+                          `<span class="muted-chip" title="${escapeHtml(tc.summary || tc.name)}">✓ ${escapeHtml(tc.name)}${
                             tc.summary ? `: ${escapeHtml(tc.summary.slice(0, 34))}` : ''
                           }</span>`
                       )
@@ -5113,7 +5991,12 @@ function renderAiTurnsHtml(turns) {
           ${
             atts.length
               ? `<div class="ai-files-grid">
-                  ${atts.map((a) => `<span class="muted-chip">📎 ${escapeHtml(a)}</span>`).join('')}
+                  ${atts
+                    .map((a) => {
+                      const attPath = `${conv?.folderPath || ''}/attachments/${a}`;
+                      return `<button type="button" class="ai-file-chip" style="padding:3px 8px;font-size:11px;" data-open-attachment="${escapeHtml(attPath)}">📎 ${escapeHtml(a)}</button>`;
+                    })
+                    .join('')}
                 </div>`
               : ''
           }
@@ -5121,6 +6004,18 @@ function renderAiTurnsHtml(turns) {
         </article>`;
     })
     .join('');
+}
+
+function openImageLightboxModal(title, src) {
+  openModal(`
+    <div class="modal-header">
+      <h3>${escapeHtml(title)}</h3>
+      <button type="button" class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <div style="text-align:center;max-height:75dvh;overflow:auto;">
+      <img src="${src}" alt="${escapeHtml(title)}" style="max-width:100%;border-radius:10px;border:1px solid var(--border-hairline);" />
+    </div>
+  `);
 }
 
 function renderFullChatsView(container) {
@@ -5135,6 +6030,7 @@ function renderFullChatsView(container) {
   if (selected && selected.id !== state.selectedChatId) {
     state.selectedChatId = selected.id;
     state.aiRepo.activeFilePath = '';
+    state.aiRepo.composer.model = selected.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
   }
 
   const loadedAi = selected && selected.repoSource === 'ai-repo' ? state.aiRepo.loadedTranscripts[selected.id] : null;
@@ -5150,12 +6046,18 @@ function renderFullChatsView(container) {
     : null;
   const isSelectedProtected = selected ? isRepoProtected(selected.project) || isRepoProtected(selected.repo) : false;
 
-  const detailTab = state.aiRepo.activeDetailTab || 'transcript';
+  const comp = state.aiRepo.composer;
+  const activeModelId = comp.model || selected?.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
+  const activeModelObj = OPENROUTER_MODELS.find((m) => m.id === activeModelId) || { id: activeModelId, label: activeModelId.split('/').pop() };
+  const hasOrKey = Boolean((state.settings.openRouterKey || '').trim());
+
   const artifacts = selected?.artifacts || [];
   const attachments = selected?.attachments || [];
   const projMaterials = selectedProjMeta?.materials || [];
   const globalRules = state.aiRepo.global?.rules || [];
   const globalSkills = state.aiRepo.global?.skills || [];
+  const proposals = selected ? state.aiRepo.pendingProjectProposals[selected.id] || [] : [];
+  const verifyInfo = selected?.branch ? state.aiRepo.branchVerify[selected.id] || null : null;
 
   const renderProjectRow = (p) => {
     const isAct = activeProjFilter.toLowerCase() === String(p.id || '').toLowerCase();
@@ -5169,27 +6071,64 @@ function renderFullChatsView(container) {
       </div>`;
   };
 
-  let detailBodyHtml = '';
+  // --- Preview Branch & Cloud Playwright Verify Banner ---
+  let verifyBannerHtml = '';
+  if (selected?.branch) {
+    const vSt = verifyInfo?.status || 'pending';
+    const vClass = vSt === 'passed' ? 'is-passed' : vSt === 'failed' ? 'is-failed' : '';
+    const vBadge =
+      vSt === 'running'
+        ? '<span class="deploy-badge is-deploying"><span class="deploy-spinner">⟳</span> Cloud Playwright Verifying…</span>'
+        : vSt === 'passed'
+        ? '<span class="deploy-badge is-live">✓ Cloud Verify Passed</span>'
+        : vSt === 'failed'
+        ? '<span class="deploy-badge is-failed">✕ Cloud Verify Failed</span>'
+        : '<span class="muted-chip">Preview Branch Ready</span>';
+
+    verifyBannerHtml = `
+      <div class="ai-verify-banner ${vClass}">
+        <div class="ai-verify-top">
+          <div class="ai-verify-info">
+            <span class="muted-chip">🌿 ${escapeHtml(selected.branch)}</span>
+            ${vBadge}
+          </div>
+          <div class="ai-verify-actions">
+            <button type="button" class="btn btn-ghost btn-xs" id="aiCheckVerifyBtn">${verifyInfo?.loading ? 'Checking…' : 'Check Verify'}</button>
+            ${verifyInfo?.htmlUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(verifyInfo.htmlUrl)}" target="_blank" rel="noopener">Run Log&nbsp;↗</a>` : ''}
+            ${selected.prUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(selected.prUrl)}" target="_blank" rel="noopener">PR&nbsp;↗</a>` : ''}
+            <button type="button" class="btn btn-primary btn-xs" id="aiMergeBranchBtn">Merge to Main</button>
+          </div>
+        </div>
+        ${
+          verifyInfo?.desktopImg || verifyInfo?.mobileImg
+            ? `<div class="ai-verify-shots">
+                ${
+                  verifyInfo.desktopImg
+                    ? `<div class="ai-verify-shot-card">
+                        <span>Desktop (1440×900)</span>
+                        <img src="${verifyInfo.desktopImg}" alt="Desktop Cloud Verify" data-lightbox-title="Desktop Preview (1440×900)" />
+                      </div>`
+                    : ''
+                }
+                ${
+                  verifyInfo.mobileImg
+                    ? `<div class="ai-verify-shot-card">
+                        <span>Mobile (390×844)</span>
+                        <img src="${verifyInfo.mobileImg}" alt="Mobile Cloud Verify" data-lightbox-title="Mobile Preview (390×844)" />
+                      </div>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  // --- Right Auxiliary Pane (Artifacts & Materials) ---
+  let auxBodyHtml = '';
   if (selected) {
-    if (detailTab === 'transcript') {
-      const bodyHtml =
-        selected.repoSource === 'ai-repo'
-          ? loadedAi
-            ? loadedAi.turns.length
-              ? renderAiTurnsHtml(loadedAi.turns)
-              : `<div class="md-content">${renderMarkdown(loadedAi.markdown || '')}</div>`
-            : '<div class="empty-state">Loading transcript from GitHub…</div>'
-          : `<div class="md-content">${
-              loadedLegacy ? renderMarkdown(loadedLegacy.body) : '<p style="color:var(--text-muted);">Loading conversation…</p>'
-            }</div>`;
-      detailBodyHtml = `
-        <div class="chat-detail-scroll" id="aiTurnsScroll">${bodyHtml}</div>
-        <form class="ai-composer-bar" id="aiAppendForm">
-          <textarea class="glass-input" id="aiAppendInput" rows="1" placeholder="Append a message / note to commit to ${escapeHtml(repoSlug)}… (Phase 3 will stream OpenRouter Gemini/Claude/GPT live here)" aria-label="Append message"></textarea>
-          <button type="submit" class="btn btn-primary btn-sm">Send &amp; Commit</button>
-        </form>
-      `;
-    } else if (detailTab === 'artifacts') {
+    if (state.aiRepo.auxTab === 'artifacts') {
       const allConvFiles = [
         ...artifacts.map((a) => ({ ...a, kind: 'artifact' })),
         ...attachments.map((a) => ({ ...a, kind: 'attachment' })),
@@ -5199,8 +6138,8 @@ function renderFullChatsView(container) {
           ? state.aiRepo.activeFilePath
           : allConvFiles[0]?.path || '';
       const activeFileObj = allConvFiles.find((f) => f.path === activePath) || null;
-      let previewHtml = '<div class="empty-state">No artifacts or attachments in this conversation folder yet.</div>';
 
+      let previewHtml = '<div class="empty-state" style="padding:18px;">No artifacts or attachments yet. Ask the AI to write a plan or attach a screenshot.</div>';
       if (activeFileObj) {
         if (activeFileObj.kind === 'attachment' && /\.(png|jpe?g|webp|gif)$/i.test(activeFileObj.name)) {
           const cachedImg = state.aiRepo.loadedImages[activeFileObj.path];
@@ -5212,13 +6151,13 @@ function renderFullChatsView(container) {
           previewHtml = `
             <div class="ai-file-preview-card">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <strong style="font-size:12.5px;">📎 ${escapeHtml(activeFileObj.name)}</strong>
+                <strong style="font-size:12px;">📎 ${escapeHtml(activeFileObj.name)}</strong>
                 <span class="muted-chip">${Math.round((activeFileObj.size || 0) / 1024)} KB</span>
               </div>
               ${
                 cachedImg
-                  ? `<img class="ai-attachment-img" src="${cachedImg}" alt="${escapeHtml(activeFileObj.name)}" />`
-                  : '<p style="color:var(--text-muted);font-size:12.5px;">Loading image from private repository…</p>'
+                  ? `<img class="ai-attachment-img" src="${cachedImg}" alt="${escapeHtml(activeFileObj.name)}" data-lightbox-title="${escapeHtml(activeFileObj.name)}" style="cursor:zoom-in;" />`
+                  : '<p style="color:var(--text-muted);font-size:12px;">Loading image from private repo…</p>'
               }
             </div>`;
         } else {
@@ -5230,11 +6169,11 @@ function renderFullChatsView(container) {
           }
           previewHtml = `
             <div class="ai-file-preview-card">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <strong style="font-size:12.5px;">📄 ${escapeHtml(activeFileObj.name)}</strong>
-                <span class="muted-chip">${escapeHtml(activeFileObj.path)}</span>
+              <div class="ai-artifact-actions">
+                <button type="button" class="btn btn-primary btn-xs" id="auxApproveArtifactBtn" data-art-name="${escapeHtml(activeFileObj.name)}">✓ Approve &amp; Proceed</button>
+                <button type="button" class="btn btn-xs" id="auxPromoteArtifactBtn" data-art-path="${escapeHtml(activeFileObj.path)}">↑ Promote to Project</button>
               </div>
-              <div class="md-content">${
+              <div class="md-content" style="font-size:12.5px;">${
                 cachedMd !== undefined
                   ? renderMarkdown(parseFrontmatter(cachedMd).body || cachedMd)
                   : '<p style="color:var(--text-muted);">Loading artifact…</p>'
@@ -5243,8 +6182,8 @@ function renderFullChatsView(container) {
         }
       }
 
-      detailBodyHtml = `
-        <div class="chat-detail-scroll">
+      auxBodyHtml = `
+        <div class="ai-aux-scroll">
           ${
             allConvFiles.length
               ? `<div class="ai-files-grid">
@@ -5265,17 +6204,16 @@ function renderFullChatsView(container) {
       `;
     } else {
       const allMatFiles = [
-        ...projMaterials.map((m) => ({ ...m, group: `Project (${selected.project})` })),
-        ...globalRules.map((r) => ({ ...r, group: 'Global Rule' })),
-        ...globalSkills.map((sk) => ({ ...sk, group: 'Global Skill' })),
+        ...projMaterials.map((m) => ({ ...m, group: `Project` })),
+        ...globalRules.map((r) => ({ ...r, group: 'Rule' })),
+        ...globalSkills.map((sk) => ({ ...sk, group: 'Skill' })),
       ];
       const activePath =
         state.aiRepo.activeFilePath && allMatFiles.some((f) => f.path === state.aiRepo.activeFilePath)
           ? state.aiRepo.activeFilePath
           : allMatFiles[0]?.path || '';
       const activeMat = allMatFiles.find((f) => f.path === activePath) || null;
-      let previewHtml = '<div class="empty-state">No project materials or global skills indexed yet.</div>';
-
+      let previewHtml = '<div class="empty-state" style="padding:18px;">No project materials or global skills yet.</div>';
       if (activeMat) {
         const cached = state.aiRepo.loadedFiles[activeMat.path];
         if (cached === undefined) {
@@ -5285,11 +6223,11 @@ function renderFullChatsView(container) {
         }
         previewHtml = `
           <div class="ai-file-preview-card">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-              <strong style="font-size:12.5px;">${escapeHtml(activeMat.name)}</strong>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px;">
+              <strong style="font-size:12px;">${escapeHtml(activeMat.name)}</strong>
               <span class="badge">${escapeHtml(activeMat.group)}</span>
             </div>
-            <div class="md-content">${
+            <div class="md-content" style="font-size:12.5px;">${
               cached !== undefined
                 ? renderMarkdown(parseFrontmatter(cached).body || cached)
                 : '<p style="color:var(--text-muted);">Loading material…</p>'
@@ -5297,10 +6235,11 @@ function renderFullChatsView(container) {
           </div>`;
       }
 
-      detailBodyHtml = `
-        <div class="chat-detail-scroll">
-          <div style="font-size:11.5px;color:var(--text-muted);">
-            Scope lock: bound to <strong>${escapeHtml(selected.project || '_general')}</strong> + <code>_global/</code> (${globalSkills.length} skill${globalSkills.length === 1 ? '' : 's'}, ${globalRules.length} rule${globalRules.length === 1 ? '' : 's'})
+      auxBodyHtml = `
+        <div class="ai-aux-scroll">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-xs" id="auxAddProjMatBtn">+&nbsp;Project Material</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="auxAddSkillBtn">+&nbsp;Global Skill</button>
           </div>
           ${
             allMatFiles.length
@@ -5321,6 +6260,160 @@ function renderFullChatsView(container) {
         </div>
       `;
     }
+  }
+
+  // --- Center Pane Markup ---
+  let centerPaneHtml = '';
+  if (selected) {
+    const turnsHtml =
+      selected.repoSource === 'ai-repo'
+        ? loadedAi
+          ? loadedAi.turns.length
+            ? renderAiTurnsHtml(loadedAi.turns, selected)
+            : `<div class="md-content">${renderMarkdown(loadedAi.markdown || '')}</div>`
+          : '<div class="empty-state">Loading transcript from GitHub…</div>'
+        : `<div class="md-content">${
+            loadedLegacy ? renderMarkdown(loadedLegacy.body) : '<p style="color:var(--text-muted);">Loading conversation…</p>'
+          }</div>`;
+
+    const streamingHtml = comp.streaming
+      ? `
+      <article class="ai-turn role-assistant is-streaming" id="aiStreamingTurn">
+        <div class="ai-turn-head">
+          <span class="ai-turn-role">${escapeHtml(activeModelObj.label)}</span>
+          <span class="ai-stream-status"><span class="deploy-spinner">⟳</span> <span data-stream-status>${escapeHtml(comp.streamStatus || 'Streaming…')}</span></span>
+        </div>
+        <details class="ai-turn-details ${comp.streamThinking ? '' : 'hidden'}" data-stream-thinking>
+          <summary>Thinking…</summary>
+          <div class="ai-turn-details-body">${escapeHtml(comp.streamThinking || '')}</div>
+        </details>
+        <details class="ai-turn-details ${comp.streamToolCalls.length ? '' : 'hidden'}" open data-stream-tools>
+          <summary>Tool calls</summary>
+          <div class="ai-tool-chips"></div>
+        </details>
+        <div class="md-content" data-stream-body>${comp.streamText ? renderMarkdown(comp.streamText) : '<p style="color:var(--text-muted);">Connecting to OpenRouter…</p>'}</div>
+      </article>`
+      : '';
+
+    const proposalsHtml = proposals
+      .map(
+        (pr, idx) => `
+      <div class="ai-proposal-card">
+        <div style="min-width:0;flex:1;">
+          <strong style="font-size:12.5px;">📦 Proposed New Repository: <code>${escapeHtml(pr.name)}</code></strong>
+          <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(pr.description || (pr.isPrivate ? 'Private GitHub repository' : 'Public GitHub repository'))}</div>
+        </div>
+        ${
+          pr.status === 'created'
+            ? `<a class="badge badge-active" href="${escapeHtml(pr.htmlUrl || '#')}" target="_blank" rel="noopener">✓ Created&nbsp;↗</a>`
+            : `<button type="button" class="btn btn-primary btn-xs" data-approve-project-idx="${idx}">Approve &amp; Create</button>`
+        }
+      </div>`
+      )
+      .join('');
+
+    centerPaneHtml = `
+      <div class="section-head" style="flex-wrap:wrap;gap:8px;">
+        <div style="min-width:0;flex:1;">
+          <h2 style="font-size:15.5px;margin-bottom:4px;">${escapeHtml(selected.title)}</h2>
+          <div class="task-meta">
+            <span class="badge ${getProjectStatusMeta(selected.project).badgeClass}"><span class="lang-dot" style="background:${getProjectStatusMeta(selected.project).color};width:6px;height:6px;"></span>${escapeHtml(selected.project || '_general')}</span>
+            ${isSelectedProtected ? '<span class="badge badge-hold" title="Write-locked read-only repository">🔒 Protected</span>' : ''}
+            <span class="badge">${escapeHtml(selected.status || 'active')}</span>
+            <span class="muted-chip">${loadedAi?.turns?.length ?? selected.turnCount ?? 0} turns</span>
+            ${(selected.tags || []).map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}
+          </div>
+        </div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+          <button type="button" class="icon-btn btn-xs" id="pinSelectedChatBtn" title="${selected.pinned ? 'Unpin' : 'Pin'} conversation" aria-label="Toggle pin">${selected.pinned ? '★' : '☆'}</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="copyExecPromptBtn" title="Copy conversation context">Copy</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="extractChatTaskBtn">+&nbsp;Task</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="editSelectedChatBtn">Edit</button>
+          <button type="button" class="btn btn-xs ${state.aiRepo.auxOpen ? 'btn-primary' : ''}" id="toggleAuxPaneBtn">Artifacts (${artifacts.length + attachments.length})</button>
+          <button type="button" class="icon-btn btn-xs danger-icon" id="deleteSelectedChatBtn" title="Delete conversation" aria-label="Delete conversation">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      ${verifyBannerHtml}
+      ${proposalsHtml}
+
+      <div class="chat-detail-scroll" id="aiTurnsScroll">
+        ${turnsHtml}
+        ${streamingHtml}
+      </div>
+
+      <!-- Antigravity Studio Composer -->
+      <div class="ai-composer-shell" id="aiComposerShell">
+        <div class="ai-composer-popup hidden" id="aiComposerPopup"></div>
+
+        <div class="ai-composer-toolbar">
+          <div class="ai-composer-pills">
+            <button type="button" class="ai-mini-pill" id="aiModelPickerBtn" aria-haspopup="menu" aria-expanded="false" title="Switch OpenRouter model (Gemini / Claude / GPT)">
+              <span>${escapeHtml(activeModelObj.label)}</span>
+              <span aria-hidden="true">▾</span>
+            </button>
+            <button type="button" class="ai-mini-pill ${comp.mode === 'plan' ? 'is-plan' : 'active'}" id="aiModeToggleBtn" title="Agent mode can propose preview-branch edits; Plan Only is read-only">
+              ${comp.mode === 'plan' ? 'Plan Only' : 'Agent'}
+            </button>
+            <button type="button" class="ai-mini-pill ${comp.activeSkills.length ? 'active' : ''}" id="aiSkillsPickerBtn" aria-haspopup="menu" aria-expanded="false" title="Attach global skills from _global/skills/">
+              Skills${comp.activeSkills.length ? ` (${comp.activeSkills.length})` : ''}&nbsp;▾
+            </button>
+            <button type="button" class="ai-mini-pill" id="aiMentionBtn" title="Attach @file, @material, @task, or @chat">@&nbsp;Context</button>
+            <button type="button" class="ai-mini-pill" id="aiSlashBtn" title="Slash commands (/plan, /review, /fix)">/&nbsp;Cmd</button>
+          </div>
+          <div class="ai-composer-pills">
+            <input type="file" id="aiImageFileInput" accept="image/*" multiple class="hidden" />
+            <button type="button" class="ai-mini-pill" id="aiAttachImgBtn" title="Upload screenshot or paste with Ctrl+V">📎&nbsp;Image</button>
+            ${
+              !hasOrKey
+                ? `<button type="button" class="ai-mini-pill" id="aiSetupOrKeyBtn" style="color:var(--amber);border-color:rgba(251,191,36,0.35);">+ OpenRouter Key</button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        ${
+          comp.mentions.length || comp.pendingImages.length || comp.activeSkills.length
+            ? `<div class="ai-context-chips">
+                ${comp.activeSkills
+                  .map(
+                    (sk) => `<span class="ai-ctx-chip" style="border-color:rgba(167,139,250,0.45);background:rgba(167,139,250,0.12);color:var(--violet);">⚡ ${escapeHtml(sk)} <button type="button" data-rm-skill="${escapeHtml(sk)}">✕</button></span>`
+                  )
+                  .join('')}
+                ${comp.mentions
+                  .map(
+                    (mn, i) => `<span class="ai-ctx-chip">@${escapeHtml(mn.kind)}: ${escapeHtml(mn.label)} <button type="button" data-rm-mention="${i}">✕</button></span>`
+                  )
+                  .join('')}
+                ${comp.pendingImages
+                  .map(
+                    (img, i) => `<span class="ai-img-thumb-chip"><img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" /><span>${escapeHtml(img.name.slice(0, 18))}</span><button type="button" data-rm-img="${i}">✕</button></span>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+
+        <form class="ai-composer-input-row" id="aiAppendForm">
+          <textarea class="glass-input" id="aiAppendInput" rows="2" placeholder="${
+            hasOrKey
+              ? `Prompt ${escapeHtml(activeModelObj.label)}… (type / for commands, @ for repo files/tasks, paste images)`
+              : `Write a note to commit to ${escapeHtml(repoSlug)}… (add OpenRouter key in Settings for live Gemini/Claude/GPT)`
+          }" aria-label="AI conversation prompt">${escapeHtml(comp.text || '')}</textarea>
+          ${
+            comp.streaming
+              ? `<button type="button" class="btn btn-danger btn-sm" id="aiStopStreamBtn">Stop</button>`
+              : `<button type="submit" class="btn btn-primary btn-sm" id="aiSendPromptBtn">${hasOrKey ? 'Send' : 'Save Note'}</button>`
+          }
+        </form>
+      </div>
+    `;
   } else {
     const statusHint =
       state.aiRepo.source === 'needs-pat'
@@ -5332,7 +6425,7 @@ function renderFullChatsView(container) {
         : `No conversations in this filter yet. Click <strong>+ New</strong> to start one inside <strong>${escapeHtml(
             activeProjFilter || 'any project'
           )}</strong>.`;
-    detailBodyHtml = `
+    centerPaneHtml = `
       <div class="empty-state" style="margin:auto 0;">
         <p style="margin:0;">${statusHint}</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
@@ -5343,9 +6436,11 @@ function renderFullChatsView(container) {
     `;
   }
 
+  const auxOpenClass = selected && state.aiRepo.auxOpen ? '' : 'aux-closed';
+
   container.innerHTML = `
     <h2 class="mobile-view-title">AI Conversations</h2>
-    <div class="chats-workspace">
+    <div class="chats-workspace ${auxOpenClass}">
       <section class="glass-card chats-list-pane">
         <div class="section-head">
           <h2>AI Conversations (${chats.length})</h2>
@@ -5396,9 +6491,9 @@ function renderFullChatsView(container) {
               <div class="chat-item-summary">${escapeHtml(c.summary || c.folderPath || c.path)}</div>
               <div class="chat-item-meta">
                 <span class="badge"><span class="lang-dot" style="background:${getProjectStatusMeta(c.project).color};width:6px;height:6px;"></span>${escapeHtml(c.project || '_general')}</span>
+                ${c.branch ? '<span class="badge badge-in_progress">🌿 PR</span>' : ''}
                 ${c.turnCount ? `<span>${c.turnCount} turns</span>` : ''}
                 ${c.artifacts?.length ? `<span>📄 ${c.artifacts.length}</span>` : ''}
-                ${c.attachments?.length ? `<span>📎 ${c.attachments.length}</span>` : ''}
                 <span>${escapeHtml(String(c.updated || '').slice(0, 10))}</span>
               </div>
             </button>`
@@ -5409,46 +6504,25 @@ function renderFullChatsView(container) {
       </section>
 
       <section class="glass-card chat-detail-pane">
-        ${
-          selected
-            ? `
-          <div class="section-head" style="flex-wrap:wrap;">
-            <div style="min-width:0;flex:1;">
-              <h2 style="font-size:16px;margin-bottom:4px;">${escapeHtml(selected.title)}</h2>
-              <div class="task-meta">
-                <span class="badge ${getProjectStatusMeta(selected.project).badgeClass}"><span class="lang-dot" style="background:${getProjectStatusMeta(selected.project).color};width:6px;height:6px;"></span>${escapeHtml(selected.project || '_general')}</span>
-                ${isSelectedProtected ? '<span class="badge badge-hold" title="Write-locked read-only repository">🔒 Protected</span>' : ''}
-                ${selected.model ? `<span class="muted-chip">${escapeHtml(selected.model)}</span>` : ''}
-                <span class="badge">${escapeHtml(selected.status || 'active')}</span>
-                ${(selected.tags || []).map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}
-              </div>
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button type="button" class="btn btn-sm" id="editSelectedChatBtn">Edit</button>
-              <button type="button" class="btn btn-ghost btn-sm" id="extractChatTaskBtn">+&nbsp;Task</button>
-              <button type="button" class="btn btn-danger btn-sm" id="deleteSelectedChatBtn">Delete</button>
-            </div>
-          </div>
-
-          <div class="chat-exec-bar">
-            <div class="pill-tabs" role="tablist">
-              <button type="button" class="pill-tab ${detailTab === 'transcript' ? 'active' : ''}" data-ai-detail-tab="transcript">Transcript (${loadedAi?.turns?.length ?? selected.turnCount ?? 0})</button>
-              <button type="button" class="pill-tab ${detailTab === 'artifacts' ? 'active' : ''}" data-ai-detail-tab="artifacts">Artifacts &amp; Files (${artifacts.length + attachments.length})</button>
-              <button type="button" class="pill-tab ${detailTab === 'materials' ? 'active' : ''}" data-ai-detail-tab="materials">Materials &amp; Skills (${projMaterials.length + globalSkills.length + globalRules.length})</button>
-            </div>
-            <div style="margin-left:auto;display:flex;gap:5px;flex-wrap:wrap;">
-              <button type="button" class="btn btn-xs" id="copyExecPromptBtn">Copy Prompt</button>
-              <button type="button" class="btn btn-ghost btn-xs" id="dispatchWorkflowBtn">Re-Index</button>
-            </div>
-          </div>
-          ${detailBodyHtml}
-        `
-            : detailBodyHtml
-        }
+        ${centerPaneHtml}
       </section>
+
+      <aside class="glass-card ai-aux-pane" aria-label="Artifacts and Materials">
+        <div class="section-head">
+          <div class="pill-tabs">
+            <button type="button" class="pill-tab ${state.aiRepo.auxTab === 'artifacts' ? 'active' : ''}" data-aux-tab="artifacts">Artifacts (${artifacts.length + attachments.length})</button>
+            <button type="button" class="pill-tab ${state.aiRepo.auxTab === 'materials' ? 'active' : ''}" data-aux-tab="materials">Materials (${projMaterials.length + globalSkills.length + globalRules.length})</button>
+          </div>
+          <button type="button" class="icon-btn btn-xs" id="closeAuxPaneBtn" title="Close pane" aria-label="Close artifacts pane">✕</button>
+        </div>
+        ${auxBodyHtml}
+      </aside>
     </div>
   `;
 
+  enhanceCodeCopyButtons(container);
+
+  // --- Bind Left Sidebar Events ---
   container.querySelector('#fullNewChatBtn')?.addEventListener('click', () =>
     openChatEditorModal(null, state.aiRepo.activeProjectFilter || '')
   );
@@ -5489,77 +6563,339 @@ function renderFullChatsView(container) {
       state.selectedChatId = btn.dataset.selectChat;
       state.aiRepo.activeFilePath = '';
       await ensureChatLoaded(state.selectedChatId);
+      const nextConv = (state.chatsIndexDoc.chats || []).find((c) => c.id === state.selectedChatId);
+      if (nextConv) {
+        state.aiRepo.composer.model = nextConv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
+        if (nextConv.branch) checkBranchCloudVerify(nextConv, true);
+      }
       renderFullChatsView(container);
     });
   });
 
-  container.querySelectorAll('[data-ai-detail-tab]').forEach((btn) => {
+  // --- Bind Aux Pane Events ---
+  container.querySelectorAll('[data-aux-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.aiRepo.activeDetailTab = btn.dataset.aiDetailTab;
+      state.aiRepo.auxTab = btn.dataset.auxTab;
       state.aiRepo.activeFilePath = '';
       renderFullChatsView(container);
     });
   });
-
+  container.querySelector('#toggleAuxPaneBtn')?.addEventListener('click', () => {
+    state.aiRepo.auxOpen = !state.aiRepo.auxOpen;
+    renderFullChatsView(container);
+  });
+  container.querySelector('#closeAuxPaneBtn')?.addEventListener('click', () => {
+    state.aiRepo.auxOpen = false;
+    renderFullChatsView(container);
+  });
   container.querySelectorAll('[data-pick-ai-file]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.aiRepo.activeFilePath = btn.dataset.pickAiFile;
       renderFullChatsView(container);
     });
   });
+  container.querySelectorAll('[data-lightbox-title]').forEach((img) => {
+    img.addEventListener('click', () => openImageLightboxModal(img.dataset.lightboxTitle, img.src));
+  });
+  container.querySelectorAll('[data-open-attachment]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.aiRepo.auxOpen = true;
+      state.aiRepo.auxTab = 'artifacts';
+      state.aiRepo.activeFilePath = btn.dataset.openAttachment;
+      renderFullChatsView(container);
+    });
+  });
 
-  if (selected) {
-    container.querySelector('#aiAppendForm')?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const inp = container.querySelector('#aiAppendInput');
-      const text = inp?.value.trim() || '';
-      if (!text) return;
-      inp.value = '';
-      await appendAiConversationTurn(selected, text, 'user');
-    });
+  if (!selected) return;
 
-    container.querySelector('#editSelectedChatBtn')?.addEventListener('click', async () => {
-      await ensureChatLoaded(selected.id);
-      openChatEditorModal(selected);
+  // --- Bind Selected Conversation Actions ---
+  container.querySelector('#pinSelectedChatBtn')?.addEventListener('click', async () => {
+    selected.pinned = !selected.pinned;
+    renderAll();
+    await persistAiConversationState(selected, `${selected.pinned ? 'Pin' : 'Unpin'} conversation: ${selected.title}`).catch(() => {});
+  });
+  container.querySelector('#editSelectedChatBtn')?.addEventListener('click', async () => {
+    await ensureChatLoaded(selected.id);
+    openChatEditorModal(selected);
+  });
+  container.querySelector('#deleteSelectedChatBtn')?.addEventListener('click', () => deleteChatEntry(selected));
+  container.querySelector('#extractChatTaskBtn')?.addEventListener('click', () => {
+    openTaskModal({
+      title: `Follow up: ${selected.title}`,
+      projectId: selected.project === '_general' ? '' : selected.project || '',
+      kind: 'task',
+      priority: 'medium',
+      notes: `Source AI conversation: ${selected.folderPath || selected.path}`,
     });
-    container.querySelector('#deleteSelectedChatBtn')?.addEventListener('click', () => {
-      deleteChatEntry(selected);
+  });
+  container.querySelector('#copyExecPromptBtn')?.addEventListener('click', async () => {
+    await ensureChatLoaded(selected.id);
+    const prompt = buildExecutionPromptForChat(selected, state.chatBodies[selected.path]?.body || '');
+    await navigator.clipboard.writeText(prompt);
+    toast('Copied AI conversation context!');
+  });
+
+  // Preview Branch Verify & Merge Actions
+  container.querySelector('#aiCheckVerifyBtn')?.addEventListener('click', () => checkBranchCloudVerify(selected, false));
+  container.querySelector('#aiMergeBranchBtn')?.addEventListener('click', () => mergeConversationBranchToMain(selected));
+
+  // Proposal Cards (1-Tap Create Repo)
+  container.querySelectorAll('[data-approve-project-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pr = proposals[Number(btn.dataset.approveProjectIdx)];
+      if (pr) approveProposedNewProject(selected, pr);
     });
-    container.querySelector('#extractChatTaskBtn')?.addEventListener('click', () => {
-      openTaskModal({
-        title: `Follow up: ${selected.title}`,
-        projectId: selected.project === '_general' ? '' : selected.project || '',
-        kind: 'task',
-        priority: 'medium',
-        notes: `Source AI conversation: ${selected.folderPath || selected.path}`,
+  });
+
+  // Aux Artifact Actions
+  container.querySelector('#auxApproveArtifactBtn')?.addEventListener('click', (e) => {
+    const artName = e.currentTarget.dataset.artName;
+    state.aiRepo.composer.mode = 'agent';
+    sendLiveAiConversationMessage(selected, `Approved artifact "${artName}". Proceed with implementation on a preview branch.`);
+  });
+  container.querySelector('#auxPromoteArtifactBtn')?.addEventListener('click', (e) => {
+    const artPath = e.currentTarget.dataset.artPath;
+    const artObj = artifacts.find((a) => a.path === artPath);
+    if (artObj) promoteArtifactToProjectMaterials(selected, artObj);
+  });
+  container.querySelector('#auxAddProjMatBtn')?.addEventListener('click', () =>
+    openAddMaterialOrSkillModal('material', selected.project || '_general')
+  );
+  container.querySelector('#auxAddSkillBtn')?.addEventListener('click', () =>
+    openAddMaterialOrSkillModal('skill', '')
+  );
+
+  // --- Composer Popups (Model, Skills, Slash Commands, @Mentions, Image Upload) ---
+  container.querySelector('#aiModelPickerBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openPopoverMenu({
+      anchorEl: e.currentTarget,
+      title: 'OpenRouter Model',
+      items: OPENROUTER_MODELS.map((m) => ({ value: m.id, label: m.label, meta: m.badge })),
+      currentValue: activeModelId,
+      width: 240,
+      onSelect: (val) => {
+        comp.model = val;
+        renderFullChatsView(container);
+      },
+    });
+  });
+
+  container.querySelector('#aiModeToggleBtn')?.addEventListener('click', () => {
+    comp.mode = comp.mode === 'plan' ? 'agent' : 'plan';
+    renderFullChatsView(container);
+  });
+
+  container.querySelector('#aiSkillsPickerBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!globalSkills.length) {
+      toast('No global skills indexed yet — click Materials → + Global Skill to add one.');
+      return;
+    }
+    openPopoverMenu({
+      anchorEl: e.currentTarget,
+      title: 'Toggle Global Skills',
+      items: globalSkills.map((sk) => ({
+        value: sk.id,
+        label: sk.name,
+        meta: comp.activeSkills.includes(sk.id) ? 'ON' : '',
+      })),
+      currentValue: comp.activeSkills[0] || '',
+      width: 240,
+      onSelect: (val) => {
+        if (comp.activeSkills.includes(val)) {
+          comp.activeSkills = comp.activeSkills.filter((x) => x !== val);
+        } else {
+          comp.activeSkills = [...comp.activeSkills, val];
+        }
+        renderFullChatsView(container);
+      },
+    });
+  });
+
+  container.querySelector('#aiSetupOrKeyBtn')?.addEventListener('click', () => openSettingsModal('ai'));
+  container.querySelector('#aiStopStreamBtn')?.addEventListener('click', () => comp.abortController?.abort());
+
+  // Remove context chips
+  container.querySelectorAll('[data-rm-skill]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      comp.activeSkills = comp.activeSkills.filter((s) => s !== btn.dataset.rmSkill);
+      renderFullChatsView(container);
+    });
+  });
+  container.querySelectorAll('[data-rm-mention]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      comp.mentions.splice(Number(btn.dataset.rmMention), 1);
+      renderFullChatsView(container);
+    });
+  });
+  container.querySelectorAll('[data-rm-img]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      comp.pendingImages.splice(Number(btn.dataset.rmImg), 1);
+      renderFullChatsView(container);
+    });
+  });
+
+  // Image picker & clipboard paste
+  const addImageFiles = (fileList) => {
+    for (const file of Array.from(fileList || [])) {
+      if (!file.type.startsWith('image/')) continue;
+      if (file.size > 4 * 1024 * 1024) {
+        toast(`Skipped ${file.name} (>4MB)`, 'err');
+        continue;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        const base64 = dataUrl.split(',')[1] || '';
+        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+        const name = file.name && file.name !== 'image.png' ? file.name : `screenshot_${Date.now().toString(36)}.${ext}`;
+        comp.pendingImages.push({ name, dataUrl, base64, mimeType: file.type });
+        renderFullChatsView(container);
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+  const fileInp = container.querySelector('#aiImageFileInput');
+  container.querySelector('#aiAttachImgBtn')?.addEventListener('click', () => fileInp?.click());
+  fileInp?.addEventListener('change', (e) => addImageFiles(e.target.files));
+
+  // Inline Slash & @Mention Popup Renderer
+  const popupEl = container.querySelector('#aiComposerPopup');
+  const inpEl = container.querySelector('#aiAppendInput');
+
+  const closePopup = () => {
+    comp.popup = null;
+    if (popupEl) {
+      popupEl.classList.add('hidden');
+      popupEl.innerHTML = '';
+    }
+  };
+
+  const renderPopup = async (type, query = '') => {
+    if (!popupEl) return;
+    comp.popup = { type, query };
+    const q = String(query || '').trim().toLowerCase();
+
+    if (type === 'slash') {
+      const hits = AI_SLASH_COMMANDS.filter((c) => !q || c.cmd.includes(q) || c.desc.toLowerCase().includes(q));
+      popupEl.innerHTML = `
+        <div class="ai-popup-head">Slash Commands</div>
+        ${hits
+          .map(
+            (c, i) => `
+          <button type="button" class="filter-dropdown-item" data-pick-slash="${i}">
+            <span class="pop-item-left"><strong>${escapeHtml(c.cmd)}</strong><span style="color:var(--text-muted);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(c.desc)}</span></span>
+          </button>`
+          )
+          .join('')}
+      `;
+      popupEl.classList.remove('hidden');
+      popupEl.querySelectorAll('[data-pick-slash]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const cmd = hits[Number(btn.dataset.pickSlash)];
+          if (!cmd) return;
+          comp.mode = cmd.mode;
+          comp.text = cmd.prefix;
+          closePopup();
+          renderFullChatsView(container);
+          setTimeout(() => document.getElementById('aiAppendInput')?.focus(), 10);
+        });
+      });
+      return;
+    }
+
+    // @Mention popup: Materials + Open Tasks + Repo Files + Other Chats
+    const repoFiles = await loadRepoFilesForMentions(selected);
+    const items = [
+      ...projMaterials.map((m) => ({ kind: 'material', label: m.name, path: m.path, meta: 'Material' })),
+      ...(state.tasksDoc.items || [])
+        .filter((t) => !t.done)
+        .slice(0, 12)
+        .map((t) => ({ kind: 'task', label: t.title, id: t.id, meta: 'Task' })),
+      ...repoFiles.map((fp) => ({ kind: 'file', label: fp, path: fp, meta: 'Repo File' })),
+      ...(state.aiRepo.conversations || [])
+        .filter((c) => c.id !== selected.id)
+        .slice(0, 8)
+        .map((c) => ({ kind: 'chat', label: c.title, id: c.id, meta: 'Chat' })),
+    ]
+      .filter((it) => !q || it.label.toLowerCase().includes(q) || it.kind.includes(q))
+      .slice(0, 14);
+
+    popupEl.innerHTML = `
+      <div class="ai-popup-head">Attach Context (@file · @material · @task · @chat)</div>
+      ${
+        items
+          .map(
+            (it, i) => `
+          <button type="button" class="filter-dropdown-item" data-pick-mention="${i}">
+            <span class="pop-item-label">${escapeHtml(it.label)}</span>
+            <span class="muted-chip">${escapeHtml(it.meta)}</span>
+          </button>`
+          )
+          .join('') || '<div style="padding:8px;font-size:12px;color:var(--text-muted);text-align:center;">No matching context</div>'
+      }
+    `;
+    popupEl.classList.remove('hidden');
+    popupEl.querySelectorAll('[data-pick-mention]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const picked = items[Number(btn.dataset.pickMention)];
+        if (picked && !comp.mentions.some((m) => m.kind === picked.kind && m.label === picked.label)) {
+          comp.mentions.push(picked);
+        }
+        // Strip trailing @query token from textarea
+        comp.text = String(inpEl?.value || '').replace(/@[^\s]*$/, '').trimStart();
+        closePopup();
+        renderFullChatsView(container);
+        setTimeout(() => document.getElementById('aiAppendInput')?.focus(), 10);
       });
     });
-    container.querySelector('#copyExecPromptBtn')?.addEventListener('click', async () => {
-      await ensureChatLoaded(selected.id);
-      const prompt = buildExecutionPromptForChat(selected, state.chatBodies[selected.path]?.body || '');
-      await navigator.clipboard.writeText(prompt);
-      toast('Copied AI conversation context to clipboard!');
-    });
-    container.querySelector('#dispatchWorkflowBtn')?.addEventListener('click', async () => {
-      if (!cfg.token) {
-        toast('Add a GitHub PAT in Settings to trigger index rebuild.', 'err');
-        openSettingsModal('github');
-        return;
+  };
+
+  container.querySelector('#aiSlashBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (comp.popup?.type === 'slash') closePopup();
+    else renderPopup('slash', '');
+  });
+  container.querySelector('#aiMentionBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (comp.popup?.type === 'mention') closePopup();
+    else renderPopup('mention', '');
+  });
+
+  if (inpEl) {
+    inpEl.addEventListener('input', () => {
+      comp.text = inpEl.value;
+      const val = inpEl.value;
+      if (val.startsWith('/') && !val.includes(' ')) {
+        renderPopup('slash', val.slice(1));
+      } else {
+        const atMatch = val.match(/(?:^|\s)@([^\s]*)$/);
+        if (atMatch) renderPopup('mention', atMatch[1]);
+        else if (comp.popup) closePopup();
       }
-      try {
-        await dispatchGitHubWorkflow({
-          owner: cfg.owner,
-          repo: cfg.repo,
-          workflowFile: 'rebuild-index.yml',
-          ref: cfg.branch || 'main',
-          token: cfg.token,
-        });
-        toast(`Dispatched rebuild-index.yml on ${repoSlug}!`);
-      } catch (err) {
-        toast(err.message, 'err');
+    });
+    inpEl.addEventListener('paste', (e) => {
+      const files = e.clipboardData?.files;
+      if (files && files.length) addImageFiles(files);
+    });
+    inpEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && comp.popup) {
+        e.preventDefault();
+        closePopup();
+      } else if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 820) {
+        e.preventDefault();
+        closePopup();
+        sendLiveAiConversationMessage(selected);
       }
     });
   }
+
+  container.querySelector('#aiAppendForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    closePopup();
+    await sendLiveAiConversationMessage(selected);
+  });
 }
 
 function renderRightChatsPanel() {

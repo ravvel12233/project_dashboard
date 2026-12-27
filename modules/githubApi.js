@@ -916,3 +916,199 @@ export async function commitMultipleFiles({
     commitUrl: newCommit.html_url || `https://github.com/${owner}/${repo}/commit/${newCommit.sha}`,
   };
 }
+
+// ============================================================================
+// Preview Branch, Pull Request, 1-Tap Merge & Cloud Verification Helpers (Phase 3)
+// ============================================================================
+
+/**
+ * Ensures `branch` exists on the repo (creating it from `baseBranch` if missing),
+ * then commits all added/modified/deleted files atomically onto `branch`.
+ */
+export async function commitFilesToPreviewBranch({
+  owner,
+  repo,
+  baseBranch = 'main',
+  branch,
+  files = [],
+  deletePaths = [],
+  message = 'AI update via Project Dashboard',
+  token,
+}) {
+  if (!token) throw new Error('GitHub PAT required.');
+  if (!branch) throw new Error('Preview branch name is required.');
+
+  const baseUrl = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  // Check if preview branch already exists
+  const checkRes = await fetch(`${baseUrl}/git/ref/heads/${encodeURIComponent(branch)}`, {
+    headers: buildHeaders(token),
+    cache: 'no-store',
+  });
+
+  if (checkRes.status === 404) {
+    // Get baseBranch SHA and create the preview branch
+    const baseRefRes = await fetch(`${baseUrl}/git/ref/heads/${encodeURIComponent(baseBranch)}`, {
+      headers: buildHeaders(token),
+      cache: 'no-store',
+    });
+    if (!baseRefRes.ok) {
+      throw new Error(`Base branch "${baseBranch}" not found (${baseRefRes.status})`);
+    }
+    const baseRef = await baseRefRes.json();
+    const createRes = await fetch(`${baseUrl}/git/refs`, {
+      method: 'POST',
+      headers: { ...buildHeaders(token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ref: `refs/heads/${branch}`,
+        sha: baseRef.object.sha,
+      }),
+    });
+    if (!createRes.ok) {
+      const err = await createRes.json().catch(() => ({}));
+      throw new Error(err.message || `Could not create branch ${branch} (${createRes.status})`);
+    }
+  } else if (!checkRes.ok) {
+    throw new Error(`Could not inspect branch ${branch} (${checkRes.status})`);
+  }
+
+  return commitMultipleFiles({
+    owner,
+    repo,
+    branch,
+    files,
+    deletePaths,
+    message,
+    token,
+  });
+}
+
+/**
+ * Opens a Pull Request from `head` into `base`, or returns the existing open PR.
+ */
+export async function createOrGetPullRequest({ owner, repo, head, base = 'main', title, body = '', token }) {
+  if (!token) throw new Error('GitHub PAT required.');
+  const baseUrl = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  const existingRes = await fetch(
+    `${baseUrl}/pulls?state=open&head=${encodeURIComponent(`${owner}:${head}`)}&base=${encodeURIComponent(base)}`,
+    { headers: buildHeaders(token), cache: 'no-store' }
+  );
+  if (existingRes.ok) {
+    const existing = await existingRes.json();
+    if (Array.isArray(existing) && existing.length > 0) {
+      return {
+        number: existing[0].number,
+        htmlUrl: existing[0].html_url,
+        title: existing[0].title,
+        alreadyExisted: true,
+      };
+    }
+  }
+
+  const createRes = await fetch(`${baseUrl}/pulls`, {
+    method: 'POST',
+    headers: { ...buildHeaders(token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: title || `AI Update: ${head}`,
+      head,
+      base,
+      body,
+    }),
+  });
+  const data = await createRes.json().catch(() => ({}));
+  if (!createRes.ok) {
+    throw new Error(data.errors?.[0]?.message || data.message || `PR creation failed (${createRes.status})`);
+  }
+  return {
+    number: data.number,
+    htmlUrl: data.html_url,
+    title: data.title,
+    alreadyExisted: false,
+  };
+}
+
+/**
+ * Merges `head` branch into `base` (1-tap Merge to Main from phone/desktop)
+ * and optionally cleans up the preview branch afterward.
+ */
+export async function mergeBranchIntoBase({
+  owner,
+  repo,
+  head,
+  base = 'main',
+  commitMessage = '',
+  deleteHead = true,
+  token,
+}) {
+  if (!token) throw new Error('GitHub PAT required.');
+  const baseUrl = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  const res = await fetch(`${baseUrl}/merges`, {
+    method: 'POST',
+    headers: { ...buildHeaders(token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      base,
+      head,
+      commit_message: commitMessage || `Merge ${head} into ${base} via Project Dashboard`,
+    }),
+  });
+
+  if (res.status === 204) {
+    return { ok: true, alreadyMerged: true, sha: null };
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.message || `Merge failed (${res.status})`);
+  }
+
+  if (deleteHead && head && head !== base) {
+    await fetch(`${baseUrl}/git/refs/heads/${encodeURIComponent(head)}`, {
+      method: 'DELETE',
+      headers: buildHeaders(token),
+    }).catch(() => {});
+  }
+
+  return {
+    ok: true,
+    alreadyMerged: false,
+    sha: data.sha || null,
+    commitUrl: data.html_url || '',
+  };
+}
+
+/**
+ * Fetches latest GitHub Actions cloud verification run (verify-ui.yml) for a preview branch.
+ */
+export async function fetchBranchVerifyRun({ owner, repo, branch, workflowFile = 'verify-ui.yml', token = '' }) {
+  if (!owner || !repo || !branch) return null;
+  const baseUrl = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const url = `${baseUrl}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?branch=${encodeURIComponent(branch)}&per_page=1`;
+  const res = await fetch(url, { headers: buildHeaders(token), cache: 'no-store' }).catch(() => null);
+  if (!res || !res.ok) return null;
+  const data = await res.json().catch(() => ({}));
+  const run = Array.isArray(data.workflow_runs) ? data.workflow_runs[0] : null;
+  if (!run) return null;
+
+  const status = String(run.status || '').toLowerCase();
+  const conclusion = String(run.conclusion || '').toLowerCase();
+  const isRunning = ACTIVE_RUN_STATES.has(status);
+  const norm = isRunning
+    ? 'running'
+    : conclusion === 'success'
+    ? 'passed'
+    : FAIL_STATES.has(conclusion)
+    ? 'failed'
+    : 'idle';
+
+  return {
+    id: run.id,
+    status: norm,
+    rawStatus: status,
+    conclusion,
+    htmlUrl: run.html_url || '',
+    headSha: String(run.head_sha || '').slice(0, 7),
+    startedAt: run.run_started_at || run.created_at || '',
+    updatedAt: run.updated_at || run.created_at || '',
+  };
+}

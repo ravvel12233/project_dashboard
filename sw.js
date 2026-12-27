@@ -1,10 +1,12 @@
-const CACHE_NAME = 'project-dashboard-v21';
+const CACHE_NAME = 'project-dashboard-v22';
 const CORE_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './modules/githubApi.js',
+  './modules/aiTools.js',
+  './modules/openRouterClient.js',
   './modules/markdown.js',
   './modules/tapdeckBridge.js',
   './manifest.webmanifest',

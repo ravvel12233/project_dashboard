@@ -1,0 +1,60 @@
+name: Verify UI Preview (Cloud Playwright)
+
+on:
+  push:
+    branches:
+      - 'ai/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Playwright Chromium
+        run: |
+          npm init -y >/dev/null 2>&1 || true
+          npm install --no-save playwright
+          npx playwright install chromium
+
+      - name: Run Desktop + Mobile Visual & Runtime Checks
+        id: verify
+        continue-on-error: true
+        run: node scripts/verify-ui-ci.mjs
+
+      - name: Upload Verification Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-verify-screenshots
+          path: verify-out/
+
+      - name: Publish Screenshots to verify-shots Branch (for Inline Chat Preview)
+        if: always() && hashFiles('verify-out/report.json') != ''
+        env:
+          SRC_BRANCH: ${{ github.ref_name }}
+        run: |
+          SLUG=$(echo "$SRC_BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
+          SHOT_BRANCH="verify-shots/$SLUG"
+          mkdir -p /tmp/vshots
+          cp verify-out/* /tmp/vshots/ 2>/dev/null || true
+          git checkout --orphan "$SHOT_BRANCH"
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/vshots/* . 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Verify screenshots for $SRC_BRANCH [skip ci]" || true
+          git push origin "$SHOT_BRANCH" --force
+
+      - name: Fail job if verification checks failed
+        if: steps.verify.outcome == 'failure'
+        run: exit 1

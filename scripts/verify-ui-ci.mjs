@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency-server + Playwright Cloud UI Verifier for Project Dashboard
+ * Runs in GitHub Actions on ai/** preview branches before merging to main.
+ * Checks JS syntax, Desktop (1440x900), Mobile (390x844), console errors, overflow,
+ * and saves desktop-verify.png, mobile-verify.png, and report.json into ./verify-out/.
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const rootDir = process.cwd();
+const outDir = path.join(rootDir, 'verify-out');
+fs.mkdirSync(outDir, { recursive: true });
+
+// 1. JS syntax check on all app modules
+const jsFiles = ['app.js', 'sw.js'];
+const modulesDir = path.join(rootDir, 'modules');
+if (fs.existsSync(modulesDir)) {
+  for (const f of fs.readdirSync(modulesDir)) {
+    if (f.endsWith('.js')) jsFiles.push(path.join('modules', f));
+  }
+}
+for (const file of jsFiles) {
+  execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
+}
+
+// 2. Lightweight static server
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.md': 'text/markdown; charset=utf-8',
+};
+
+const server = http.createServer((req, res) => {
+  const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  let filePath = path.join(rootDir, urlPath === '/' ? 'index.html' : urlPath);
+  if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
+    filePath = path.join(filePath, 'index.html');
+  }
+  if (!fs.existsSync(filePath)) {
+    res.writeHead(404);
+    res.end('Not found');
+    return;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  fs.createReadStream(filePath).pipe(res);
+});
+
+await new Promise((resolve) => server.listen(4173, '127.0.0.1', resolve));
+
+const report = {
+  passed: true,
+  timestamp: new Date().toISOString(),
+  consoleErrors: [],
+  pageErrors: [],
+  checks: {},
+};
+
+try {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ headless: true });
+
+  // --- DESKTOP 1440x900 ---
+  const dCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const dPage = await dCtx.newPage();
+  dPage.on('console', (m) => {
+    if (m.type() === 'error') report.consoleErrors.push(`[desktop] ${m.text()}`);
+  });
+  dPage.on('pageerror', (e) => report.pageErrors.push(`[desktop] ${e.message}`));
+
+  await dPage.goto('http://127.0.0.1:4173/', { waitUntil: 'networkidle' });
+  await dPage.waitForTimeout(900);
+  const dOverflow = await dPage.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 1
+  );
+  report.checks.desktopOverflow = !dOverflow;
+  await dPage.screenshot({ path: path.join(outDir, 'desktop-verify.png') });
+
+  // Click through Tasks & AI Conversations to ensure zero runtime crashes
+  await dPage.click('[data-view="tasks"]');
+  await dPage.waitForTimeout(300);
+  await dPage.click('[data-view="chats"]');
+  await dPage.waitForTimeout(300);
+  await dCtx.close();
+
+  // --- MOBILE 390x844 ---
+  const mCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const mPage = await mCtx.newPage();
+  mPage.on('console', (m) => {
+    if (m.type() === 'error') report.consoleErrors.push(`[mobile] ${m.text()}`);
+  });
+  mPage.on('pageerror', (e) => report.pageErrors.push(`[mobile] ${e.message}`));
+
+  await mPage.goto('http://127.0.0.1:4173/', { waitUntil: 'networkidle' });
+  await mPage.waitForTimeout(900);
+  const mobileGeom = await mPage.evaluate(() => {
+    const nav = document.querySelector('.mobile-bottom-nav')?.getBoundingClientRect();
+    const fab = document.querySelector('#mobileFabNewTaskBtn')?.getBoundingClientRect();
+    return {
+      overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+      navFlushBottom: nav ? Math.abs(nav.bottom - window.innerHeight) <= 2 : false,
+      fabClearOfNav: nav && fab ? fab.bottom < nav.top : false,
+    };
+  });
+  report.checks.mobileOverflow = !mobileGeom.overflow;
+  report.checks.mobileNavFlush = mobileGeom.navFlushBottom;
+  report.checks.mobileFabClear = mobileGeom.fabClearOfNav;
+  await mPage.screenshot({ path: path.join(outDir, 'mobile-verify.png') });
+  await mCtx.close();
+
+  await browser.close();
+
+  if (
+    report.pageErrors.length > 0 ||
+    report.consoleErrors.length > 0 ||
+    !report.checks.desktopOverflow ||
+    !report.checks.mobileOverflow
+  ) {
+    report.passed = false;
+  }
+} catch (err) {
+  report.passed = false;
+  report.pageErrors.push(err.message || String(err));
+} finally {
+  server.close();
+  fs.writeFileSync(path.join(outDir, 'report.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');
+  console.log('Cloud UI Verify Report:', JSON.stringify(report, null, 2));
+  if (!report.passed) process.exit(1);
+}
