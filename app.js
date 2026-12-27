@@ -954,6 +954,7 @@ function startDeployWatcher() {
         deployPollTimer = null;
       }
     } else {
+      syncIosStandaloneViewportHeight();
       pollDeployStatuses({ includeAll: Boolean(state.settings.token), silent: true });
     }
   });
@@ -6442,9 +6443,12 @@ function wireGlobalEvents() {
   document.getElementById('mobileSheetScrim')?.addEventListener('click', closeTaskDropdowns);
   window.addEventListener('click', closeTaskDropdowns);
   window.addEventListener('resize', () => {
+    syncIosStandaloneViewportHeight();
     closeGlobalPopover();
     updateTopbarDeployPill();
   });
+  window.addEventListener('orientationchange', () => setTimeout(syncIosStandaloneViewportHeight, 120));
+  window.addEventListener('focusout', () => setTimeout(syncIosStandaloneViewportHeight, 120));
 
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -6476,7 +6480,37 @@ function wireGlobalEvents() {
   });
 }
 
+function syncIosStandaloneViewportHeight() {
+  const root = document.documentElement;
+  const isStandalone =
+    window.navigator.standalone === true ||
+    window.matchMedia('(display-mode: standalone)').matches ||
+    window.matchMedia('(display-mode: fullscreen)').matches;
+  const isIOS =
+    /iP(hone|ad|od)/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+  if (!isStandalone || !isIOS) {
+    root.style.removeProperty('--app-height');
+    return;
+  }
+
+  const isPortrait = window.innerHeight >= window.innerWidth;
+  const physicalH = isPortrait
+    ? Math.max(window.screen.height || 0, window.screen.width || 0)
+    : Math.min(window.screen.height || 0, window.screen.width || 0);
+  const gap = physicalH - window.innerHeight;
+
+  // On iOS standalone PWAs with black-translucent + viewport-fit=cover, WebKit often
+  // launches with innerHeight short by the top status bar height (~47–59px).
+  const targetH = gap > 8 && gap <= 100 ? physicalH : window.innerHeight;
+  if (targetH > 0) {
+    root.style.setProperty('--app-height', `${targetH}px`);
+  }
+}
+
 async function boot() {
+  syncIosStandaloneViewportHeight();
   applyThemeAndShell();
   wireGlobalEvents();
   await loadAllData(false);

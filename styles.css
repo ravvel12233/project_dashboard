@@ -131,6 +131,14 @@ body {
   overscroll-behavior: none;
 }
 
+/* Fix iOS Standalone PWA cold-start 47px/59px bottom chin gap */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html, body {
+    height: 100vh;
+    height: var(--app-height, 100vh);
+  }
+}
+
 a { color: var(--accent); text-decoration: none; touch-action: manipulation; }
 button, input, select, textarea, [role="button"] {
   font: inherit;
@@ -1180,6 +1188,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   gap: 8px;
   text-align: left;
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
@@ -2969,8 +2979,21 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   .desktop-chats-toggle { display: none; }
   .sidebar-collapse-btn { display: none; }
 
-  /* Edge-to-Edge Native Canvas on Phone */
+  /* Edge-to-Edge Native Canvas + True Flex-Column Shell on Phone (immune to iOS fixed-bottom chin bug) */
+  .app-shell {
+    position: relative;
+    top: auto;
+    right: auto;
+    bottom: auto;
+    left: auto;
+    width: 100%;
+    height: 100%;
+    flex-direction: column;
+  }
   .main-column.floating-canvas {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
     margin: 0;
     border-radius: 0;
     border: none;
@@ -2982,6 +3005,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
     top: 0;
     left: 0;
     bottom: 0;
+    height: var(--app-height, 100%);
     width: 276px !important;
     background: var(--bg-floating);
     border-right: 1px solid var(--border-hairline);
@@ -2995,6 +3019,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
     display: block;
     position: fixed;
     inset: 0;
+    height: var(--app-height, 100%);
     z-index: 45;
     background: rgba(4, 6, 10, 0.65);
     backdrop-filter: blur(4px);
@@ -3012,7 +3037,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   .deploy-pop { min-width: 0; max-width: none; }
 
   .view-container {
-    padding: 4px 14px calc(132px + max(8px, env(safe-area-inset-bottom, 0px)));
+    padding: 4px 14px 78px;
   }
   .mobile-view-title { display: block; }
 
@@ -3026,7 +3051,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
     padding: 16px;
   }
   .focus-ring-wrap { align-self: center; }
-  .hero-side-stack { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .hero-side-stack { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
   .bento-metric-card { padding: 13px 14px; }
   .bento-big { font-size: 22px; }
 
@@ -3113,7 +3138,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
     top: auto !important;
     left: 10px !important;
     right: 10px !important;
-    bottom: max(10px, env(safe-area-inset-bottom, 0px)) !important;
+    bottom: max(10px, calc(env(safe-area-inset-bottom, 0px) - 16px)) !important;
     width: auto !important;
     max-width: none !important;
     z-index: 60;
@@ -3145,7 +3170,11 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   .right-panel { display: none !important; }
 
   /* Native iOS Bottom Sheet Modals */
-  .modal-overlay { align-items: flex-end; padding: env(safe-area-inset-top, 0px) 0 0; }
+  .modal-overlay {
+    align-items: flex-end;
+    padding: env(safe-area-inset-top, 0px) 0 0;
+    height: var(--app-height, 100%);
+  }
   .modal-card {
     width: 100%;
     max-height: 90dvh;
@@ -3175,26 +3204,28 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
     left: 12px;
     right: 12px;
     max-width: none;
-    bottom: calc(134px + max(8px, env(safe-area-inset-bottom, 0px)));
+    bottom: calc(122px + max(6px, calc(env(safe-area-inset-bottom, 0px) - 16px)));
   }
 
-  /* Docked Full-Width Bottom Tab Bar (TapDeck-Style) + Floating '+' FAB Above Bottom-Right */
+  /* Docked Full-Width Bottom Tab Bar (Flex-Docked to True Screen Bottom) + Floating '+' FAB */
   .mobile-dock-wrap {
     display: block;
-    pointer-events: none;
+    position: relative;
+    flex-shrink: 0;
+    width: 100%;
+    z-index: 40;
+    overflow: visible;
+    pointer-events: auto;
   }
   .mobile-bottom-nav {
     pointer-events: auto;
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    z-index: 40;
+    position: relative;
+    width: 100%;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    padding: 6px max(6px, env(safe-area-inset-right, 0px)) max(8px, env(safe-area-inset-bottom, 0px)) max(6px, env(safe-area-inset-left, 0px));
+    padding: 4px max(6px, env(safe-area-inset-right, 0px)) max(6px, calc(env(safe-area-inset-bottom, 0px) - 16px)) max(6px, env(safe-area-inset-left, 0px));
     border-radius: 0;
-    background: rgba(7, 10, 17, 0.94);
+    background: rgba(7, 10, 17, 0.96);
     backdrop-filter: blur(26px) saturate(180%);
     -webkit-backdrop-filter: blur(26px) saturate(180%);
     border-top: 1px solid var(--border-hairline);
@@ -3203,7 +3234,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
     -webkit-user-select: none;
   }
   [data-theme="light"] .mobile-bottom-nav {
-    background: rgba(248, 250, 252, 0.94);
+    background: rgba(248, 250, 252, 0.96);
     border-top-color: rgba(15, 23, 42, 0.1);
     box-shadow: 0 -6px 22px rgba(15, 23, 42, 0.08);
   }
@@ -3212,8 +3243,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 3px;
-    padding: 5px 4px 4px;
+    gap: 2px;
+    padding: 4px 4px 3px;
     border: none;
     background: transparent;
     color: var(--text-muted);
@@ -3221,7 +3252,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
     font-weight: 500;
     letter-spacing: -0.005em;
     cursor: pointer;
-    min-height: 46px;
+    min-height: 44px;
     border-radius: 8px;
     transition: color 120ms ease, transform 90ms ease;
   }
@@ -3234,9 +3265,9 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 
   .mobile-fab {
     pointer-events: auto;
-    position: fixed;
+    position: absolute;
     right: max(16px, env(safe-area-inset-right, 0px));
-    bottom: calc(54px + max(8px, env(safe-area-inset-bottom, 0px)) + 14px);
+    bottom: calc(100% + 14px);
     z-index: 42;
     width: 52px;
     height: 52px;
