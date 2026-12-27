@@ -1,11 +1,16 @@
 import {
+  commitMultipleFiles,
   createGitHubRepo,
   deleteRepoFile,
   dispatchGitHubWorkflow,
   fetchGitHubRepos,
   fetchRepoDeployStatus,
+  listRepoTreeRecursive,
+  readExternalRepoDataUrl,
+  readExternalRepoFile,
   readRepoFile,
   verifyGitHubConnection,
+  writeBinaryRepoFile,
   writeRepoFile,
 } from './modules/githubApi.js';
 import {
@@ -29,6 +34,7 @@ import {
 const STORAGE = {
   SETTINGS: 'pd_settings_v1',
   SESSION_PAT: 'pd_session_pat_v1',
+  SESSION_OR_KEY: 'pd_session_or_key_v1',
   LOCAL_DATA: 'pd_local_drafts_v1',
   UI_PREFS: 'pd_ui_prefs_v1',
   TD_SESSION: 'pd_tapdeck_session_v1',
@@ -73,11 +79,17 @@ const DEFAULT_SETTINGS = {
   githubUsername: 'ravvel12233',
   tokenStorage: 'local', // 'local' | 'session'
   token: '',
+  aiRepoOwner: 'ravvel12233',
+  aiRepoName: 'ai-conversations-UI',
+  aiRepoBranch: 'main',
+  openRouterKey: '',
+  defaultAiModel: 'google/gemini-2.5-flash',
+  protectedRepos: 'tapdeck, tapdeck-mobile',
   tapdeckSupabaseUrl: '',
   tapdeckAnonKey: '',
   tapdeckSpaceName: 'Project Dashboard',
   runnerWebhookUrl: '',
-  defaultWorkflowFile: 'sync-chats-index.yml',
+  defaultWorkflowFile: 'rebuild-index.yml',
 };
 
 const state = {
@@ -112,6 +124,21 @@ const state = {
     projectSearch: '',
   },
   chatFilter: { query: '', status: 'all' },
+  aiRepo: {
+    connected: false,
+    source: 'none', // 'github' | 'needs-pat' | 'missing' | 'error' | 'none'
+    errorMsg: '',
+    global: { rules: [], skills: [] },
+    projects: [],
+    conversations: [],
+    loadedTranscripts: {}, // convId -> { turns: [], markdown: '', meta: {} }
+    loadedFiles: {}, // repoPath -> content string
+    loadedImages: {}, // repoPath -> dataUrl
+    activeProjectFilter: '',
+    otherProjectsExpanded: false,
+    activeDetailTab: 'transcript', // 'transcript' | 'artifacts' | 'materials'
+    activeFilePath: '',
+  },
   tapdeckSession: loadTapDeckSession(),
   tapdeckSnapshot: null,
   syncStatus: 'readonly', // 'connected' | 'readonly' | 'saving' | 'error'
@@ -140,9 +167,11 @@ function loadSettings() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE.SETTINGS) || '{}');
     const sessionPat = sessionStorage.getItem(STORAGE.SESSION_PAT) || '';
+    const sessionOrKey = sessionStorage.getItem(STORAGE.SESSION_OR_KEY) || '';
     const merged = { ...DEFAULT_SETTINGS, ...saved };
-    if (merged.tokenStorage === 'session' && sessionPat) {
-      merged.token = sessionPat;
+    if (merged.tokenStorage === 'session') {
+      if (sessionPat) merged.token = sessionPat;
+      if (sessionOrKey) merged.openRouterKey = sessionOrKey;
     }
     return merged;
   } catch {
@@ -155,9 +184,12 @@ function saveSettings(next) {
   const toPersist = { ...state.settings };
   if (state.settings.tokenStorage === 'session') {
     sessionStorage.setItem(STORAGE.SESSION_PAT, state.settings.token || '');
+    sessionStorage.setItem(STORAGE.SESSION_OR_KEY, state.settings.openRouterKey || '');
     toPersist.token = '';
+    toPersist.openRouterKey = '';
   } else {
     sessionStorage.removeItem(STORAGE.SESSION_PAT);
+    sessionStorage.removeItem(STORAGE.SESSION_OR_KEY);
   }
   localStorage.setItem(STORAGE.SETTINGS, JSON.stringify(toPersist));
 }
@@ -211,6 +243,9 @@ function saveLocalDrafts() {
       tasksDoc: state.tasksDoc,
       chatsIndexDoc: state.chatsIndexDoc,
       chatBodies: state.chatBodies,
+      aiRepoProjects: state.aiRepo.projects,
+      aiRepoConversations: state.aiRepo.conversations,
+      aiRepoTranscripts: state.aiRepo.loadedTranscripts,
     })
   );
 }
@@ -1421,6 +1456,13 @@ async function loadAllData(forceRefreshRepos = false) {
       if (drafts.tasksDoc) state.tasksDoc = drafts.tasksDoc;
       if (drafts.chatsIndexDoc) state.chatsIndexDoc = drafts.chatsIndexDoc;
       if (drafts.chatBodies) state.chatBodies = { ...state.chatBodies, ...drafts.chatBodies };
+      if (Array.isArray(drafts.aiRepoProjects)) state.aiRepo.projects = drafts.aiRepoProjects;
+      if (Array.isArray(drafts.aiRepoConversations)) {
+        state.aiRepo.conversations = drafts.aiRepoConversations.map(normalizeAiConvEntry);
+      }
+      if (drafts.aiRepoTranscripts) {
+        state.aiRepo.loadedTranscripts = { ...state.aiRepo.loadedTranscripts, ...drafts.aiRepoTranscripts };
+      }
       state.hasUnsyncedLocalDrafts = true;
     } else {
       state.hasUnsyncedLocalDrafts = false;
@@ -1459,6 +1501,9 @@ async function loadAllData(forceRefreshRepos = false) {
     console.warn('GitHub repo refresh skipped:', err.message);
   }
 
+  // Pull AI Conversations from dedicated ravvel12233/ai-conversations-UI repo (non-blocking)
+  await loadAiConversationsRepo();
+
   if (state.selectedChatId) {
     await ensureChatLoaded(state.selectedChatId);
   }
@@ -1466,9 +1511,366 @@ async function loadAllData(forceRefreshRepos = false) {
   renderAll();
 }
 
+// ============================================================================
+// AI Conversations Dedicated GitHub Repo (ravvel12233/ai-conversations-UI)
+// ============================================================================
+function getAiRepoConfig() {
+  return {
+    owner: (state.settings.aiRepoOwner || state.settings.owner || 'ravvel12233').trim(),
+    repo: (state.settings.aiRepoName || 'ai-conversations-UI').trim(),
+    branch: (state.settings.aiRepoBranch || 'main').trim(),
+    token: state.settings.token || '',
+  };
+}
+
+function isRepoProtected(repoNameOrSlug) {
+  const clean = String(repoNameOrSlug || '').trim().toLowerCase();
+  if (!clean) return false;
+  const shortName = clean.includes('/') ? clean.split('/').pop() : clean;
+  const protectedList = String(state.settings.protectedRepos || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (protectedList.includes(clean) || protectedList.includes(shortName)) return true;
+  const pMeta = (state.aiRepo.projects || []).find(
+    (p) =>
+      String(p.id || '').toLowerCase() === shortName ||
+      String(p.repo || '').toLowerCase() === clean
+  );
+  return Boolean(pMeta?.protected);
+}
+
+function normalizeAiConvEntry(conv) {
+  return {
+    id: conv.id,
+    slug: conv.slug || slugify(conv.title || conv.id),
+    title: conv.title || conv.slug || 'Untitled Conversation',
+    project: conv.project || '_general',
+    repo: conv.repo || '',
+    status: conv.status || 'active',
+    model: conv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash',
+    tags: Array.isArray(conv.tags) ? conv.tags : [],
+    pinned: Boolean(conv.pinned),
+    archived: Boolean(conv.archived),
+    antigravityId: conv.antigravityId || '',
+    branch: conv.branch || '',
+    prUrl: conv.prUrl || '',
+    turnCount: Number(conv.turnCount || 0),
+    summary: conv.summary || '',
+    created: conv.created || conv.updated || new Date().toISOString(),
+    updated: conv.updated || conv.created || todayKey(),
+    folderPath: conv.folderPath || `projects/${conv.project || '_general'}/conversations/${conv.slug || conv.id}`,
+    metaPath: conv.metaPath || '',
+    transcriptPath: conv.transcriptPath || '',
+    markdownPath: conv.markdownPath || '',
+    path: conv.markdownPath || conv.transcriptPath || conv.folderPath || conv.id,
+    artifacts: Array.isArray(conv.artifacts) ? conv.artifacts : [],
+    attachments: Array.isArray(conv.attachments) ? conv.attachments : [],
+    scratch: Array.isArray(conv.scratch) ? conv.scratch : [],
+    repoSource: 'ai-repo',
+  };
+}
+
+function buildAiRepoIndexPayload() {
+  const projects = (state.aiRepo.projects || []).map((p) => {
+    const convs = (state.aiRepo.conversations || []).filter(
+      (c) => String(c.project || '').toLowerCase() === String(p.id || '').toLowerCase()
+    );
+    const latest = convs
+      .map((c) => c.updated || '')
+      .filter(Boolean)
+      .sort()
+      .reverse()[0] || '';
+    return {
+      ...p,
+      conversationCount: convs.length,
+      lastUpdated: latest,
+    };
+  });
+
+  const conversations = (state.aiRepo.conversations || []).map((c) => ({
+    id: c.id,
+    slug: c.slug,
+    title: c.title,
+    project: c.project,
+    repo: c.repo,
+    status: c.status,
+    model: c.model,
+    tags: c.tags || [],
+    pinned: Boolean(c.pinned),
+    archived: Boolean(c.archived),
+    antigravityId: c.antigravityId || '',
+    branch: c.branch || '',
+    prUrl: c.prUrl || '',
+    turnCount: Number(c.turnCount || 0),
+    summary: c.summary || '',
+    created: c.created || c.updated,
+    updated: c.updated,
+    folderPath: c.folderPath,
+    metaPath: c.metaPath,
+    transcriptPath: c.transcriptPath,
+    markdownPath: c.markdownPath,
+    artifacts: c.artifacts || [],
+    attachments: c.attachments || [],
+    scratch: c.scratch || [],
+  }));
+
+  return {
+    schemaVersion: 2,
+    repo: `${getAiRepoConfig().owner}/${getAiRepoConfig().repo}`,
+    updatedAt: Date.now(),
+    global: state.aiRepo.global || { rules: [], skills: [] },
+    projects,
+    conversations,
+  };
+}
+
+function syncChatsIndexFromAiRepo() {
+  const normalized = (state.aiRepo.conversations || []).map(normalizeAiConvEntry);
+  state.chatsIndexDoc = {
+    schemaVersion: 2,
+    updatedAt: Date.now(),
+    chats: normalized,
+  };
+  if (
+    (!state.selectedChatId || !normalized.some((c) => c.id === state.selectedChatId)) &&
+    normalized.length > 0
+  ) {
+    state.selectedChatId = normalized[0].id;
+  }
+}
+
+async function loadAiConversationsRepo() {
+  const cfg = getAiRepoConfig();
+  if (!cfg.owner || !cfg.repo) {
+    state.aiRepo.connected = false;
+    state.aiRepo.source = 'none';
+    return;
+  }
+
+  try {
+    const res = await readExternalRepoFile({
+      owner: cfg.owner,
+      repo: cfg.repo,
+      branch: cfg.branch,
+      path: 'index.json',
+      token: cfg.token,
+    });
+    const doc = JSON.parse(res.content);
+    state.aiRepo.connected = true;
+    state.aiRepo.source = 'github';
+    state.aiRepo.errorMsg = '';
+    state.aiRepo.global = doc.global || { rules: [], skills: [] };
+    state.aiRepo.projects = Array.isArray(doc.projects) ? doc.projects : [];
+    state.aiRepo.conversations = (Array.isArray(doc.conversations) ? doc.conversations : []).map(
+      normalizeAiConvEntry
+    );
+    syncChatsIndexFromAiRepo();
+  } catch (err) {
+    state.aiRepo.connected = false;
+    if (!cfg.token) {
+      state.aiRepo.source = 'needs-pat';
+      state.aiRepo.errorMsg = `Add your GitHub PAT in Settings to connect private repo ${cfg.owner}/${cfg.repo}.`;
+    } else if (err.status === 404) {
+      state.aiRepo.source = 'missing';
+      state.aiRepo.errorMsg = `Repository ${cfg.owner}/${cfg.repo} (or index.json) not found on GitHub yet.`;
+    } else {
+      state.aiRepo.source = 'error';
+      state.aiRepo.errorMsg = err.message || 'Unable to load AI Conversations repository.';
+    }
+  }
+}
+
+function parseTranscriptJsonl(raw) {
+  const turns = [];
+  for (const line of String(raw || '').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === 'object') turns.push(obj);
+    } catch {
+      // skip malformed line
+    }
+  }
+  return turns;
+}
+
+function renderTurnsToMarkdownMirror(conv, turns) {
+  const lines = [
+    `# ${conv.title}`,
+    '',
+    `- **Project:** \`${conv.project}\`${conv.repo ? ` (${conv.repo})` : ''}`,
+    `- **Model:** \`${conv.model || 'google/gemini-2.5-flash'}\` · **Status:** \`${conv.status || 'active'}\``,
+    `- **Turns:** ${turns.length} · **Updated:** ${String(conv.updated || todayKey()).slice(0, 10)}`,
+    '',
+    '---',
+    '',
+  ];
+  for (const t of turns) {
+    const who = t.role === 'user' ? 'User' : `Assistant (${t.model || conv.model || 'model'})`;
+    const ts = String(t.timestamp || '').replace('T', ' ').slice(0, 16);
+    lines.push(`## ${who}${ts ? ` · ${ts} UTC` : ''}`, '');
+    if (Array.isArray(t.attachments) && t.attachments.length) {
+      lines.push(t.attachments.map((a) => `![${a}](./attachments/${a})`).join(' '), '');
+    }
+    if (Array.isArray(t.toolCalls) && t.toolCalls.length) {
+      lines.push(
+        `<details><summary>Tool calls (${t.toolCalls.length})</summary>\n\n${t.toolCalls
+          .map((c) => `- \`${c.name}\`${c.summary ? ` — ${c.summary}` : ''}`)
+          .join('\n')}\n\n</details>`,
+        ''
+      );
+    }
+    lines.push(t.text || '', '', '---', '');
+  }
+  return lines.join('\n');
+}
+
+function getAiProjectsGrouped() {
+  const aiProjMap = new Map();
+  for (const p of state.aiRepo.projects || []) {
+    aiProjMap.set(String(p.id || '').toLowerCase(), {
+      ...p,
+      conversationCount: (state.aiRepo.conversations || []).filter(
+        (c) => String(c.project || '').toLowerCase() === String(p.id || '').toLowerCase()
+      ).length,
+      protected: isRepoProtected(p.id) || isRepoProtected(p.repo) || Boolean(p.protected),
+    });
+  }
+
+  // Merge all live GitHub repos from Projects tab so every repo is selectable right away
+  for (const r of getMergedProjects()) {
+    const key = String(r.id || '').toLowerCase();
+    if (!aiProjMap.has(key)) {
+      aiProjMap.set(key, {
+        id: r.id,
+        name: r.name || r.id,
+        repo: r.repo || `${state.settings.owner}/${r.id}`,
+        protected: isRepoProtected(r.id) || isRepoProtected(r.repo),
+        defaultModel: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
+        notes: r.notes || '',
+        folderPath: `projects/${r.id}`,
+        materials: [],
+        conversationCount: (state.aiRepo.conversations || []).filter(
+          (c) => String(c.project || '').toLowerCase() === key
+        ).length,
+        lastUpdated: '',
+        isLiveOnly: true,
+      });
+    }
+  }
+
+  const all = Array.from(aiProjMap.values());
+  const active = all
+    .filter((p) => p.conversationCount > 0 || (p.materials && p.materials.length > 0 && p.id !== '_general'))
+    .sort((a, b) => {
+      if (a.id === '_general') return 1;
+      if (b.id === '_general') return -1;
+      return (
+        String(b.lastUpdated || '').localeCompare(String(a.lastUpdated || '')) ||
+        b.conversationCount - a.conversationCount ||
+        a.name.localeCompare(b.name)
+      );
+    });
+
+  const activeSet = new Set(active.map((p) => p.id.toLowerCase()));
+  const other = all
+    .filter((p) => !activeSet.has(p.id.toLowerCase()))
+    .sort((a, b) => {
+      if (a.id === '_general') return 1;
+      if (b.id === '_general') return -1;
+      return a.name.localeCompare(b.name);
+    });
+
+  return { active, other, all };
+}
+
+async function loadAiRepoTextFile(repoPath) {
+  if (!repoPath) return '';
+  if (state.aiRepo.loadedFiles[repoPath] !== undefined) return state.aiRepo.loadedFiles[repoPath];
+  const cfg = getAiRepoConfig();
+  try {
+    const res = await readExternalRepoFile({
+      owner: cfg.owner,
+      repo: cfg.repo,
+      branch: cfg.branch,
+      path: repoPath,
+      token: cfg.token,
+    });
+    state.aiRepo.loadedFiles[repoPath] = res.content;
+    return res.content;
+  } catch (err) {
+    return `_Unable to load \`${repoPath}\`: ${err.message}_`;
+  }
+}
+
+async function loadAiRepoAttachmentImage(repoPath) {
+  if (!repoPath) return '';
+  if (state.aiRepo.loadedImages[repoPath]) return state.aiRepo.loadedImages[repoPath];
+  const cfg = getAiRepoConfig();
+  try {
+    const dataUrl = await readExternalRepoDataUrl({
+      owner: cfg.owner,
+      repo: cfg.repo,
+      branch: cfg.branch,
+      path: repoPath,
+      token: cfg.token,
+    });
+    state.aiRepo.loadedImages[repoPath] = dataUrl;
+    return dataUrl;
+  } catch {
+    return '';
+  }
+}
+
 async function ensureChatLoaded(chatId) {
   const entry = (state.chatsIndexDoc.chats || []).find((c) => c.id === chatId);
-  if (!entry || state.chatBodies[entry.path]) return;
+  if (!entry) return;
+
+  if (entry.repoSource === 'ai-repo') {
+    if (state.aiRepo.loadedTranscripts[entry.id]) return;
+    const cfg = getAiRepoConfig();
+    let turns = [];
+    let markdown = '';
+    try {
+      if (entry.transcriptPath) {
+        const trRes = await readExternalRepoFile({
+          owner: cfg.owner,
+          repo: cfg.repo,
+          branch: cfg.branch,
+          path: entry.transcriptPath,
+          token: cfg.token,
+        });
+        turns = parseTranscriptJsonl(trRes.content);
+      }
+      if (!turns.length && entry.markdownPath) {
+        const mdRes = await readExternalRepoFile({
+          owner: cfg.owner,
+          repo: cfg.repo,
+          branch: cfg.branch,
+          path: entry.markdownPath,
+          token: cfg.token,
+        });
+        markdown = mdRes.content;
+      }
+    } catch (err) {
+      markdown = `_Unable to load conversation from ${cfg.owner}/${cfg.repo}: ${err.message}_`;
+    }
+
+    const previewBody =
+      markdown ||
+      turns
+        .slice(-4)
+        .map((t) => `**${t.role === 'user' ? 'You' : 'Assistant'}:** ${t.text || ''}`)
+        .join('\n\n---\n\n');
+
+    state.aiRepo.loadedTranscripts[entry.id] = { turns, markdown, meta: entry };
+    state.chatBodies[entry.path] = { raw: previewBody, meta: entry, body: previewBody };
+    return;
+  }
+
+  if (state.chatBodies[entry.path]) return;
   try {
     const { owner, repo, branch, token } = state.settings;
     const res = await readRepoFile({
@@ -1543,6 +1945,164 @@ async function saveProjects(commitMessage = 'Update projects metadata via Projec
 }
 
 async function saveChatFile(entry, markdownBody, isNew = false) {
+  // Always use the unified ai-conversations-UI turn-based schema for new & ai-repo conversations
+  const cfg = getAiRepoConfig();
+  const useAiRepo = isNew || state.aiRepo.connected || entry.repoSource === 'ai-repo';
+
+  if (useAiRepo) {
+    const nowIso = new Date().toISOString();
+    const projId = entry.project && entry.project !== 'general' ? entry.project : '_general';
+    const linkedProj = getMergedProjects().find((p) => p.id.toLowerCase() === projId.toLowerCase());
+    const slug = entry.slug || `${todayKey()}-${slugify(entry.title)}`;
+    const folderPath = entry.folderPath || `projects/${projId}/conversations/${slug}`;
+    const metaPath = `${folderPath}/meta.json`;
+    const transcriptPath = `${folderPath}/transcript.jsonl`;
+    const markdownPath = `${folderPath}/conversation.md`;
+
+    const existingLoaded = state.aiRepo.loadedTranscripts[entry.id];
+    let turns = existingLoaded?.turns ? [...existingLoaded.turns] : [];
+    if (isNew || turns.length === 0) {
+      if (String(markdownBody || '').trim()) {
+        turns = [
+          {
+            id: 'turn_1',
+            role: 'user',
+            timestamp: nowIso,
+            text: String(markdownBody).trim(),
+            attachments: [],
+          },
+        ];
+      }
+    }
+
+    const updatedConv = normalizeAiConvEntry({
+      ...entry,
+      slug,
+      project: projId,
+      repo: entry.repo || linkedProj?.repo || (projId === '_general' ? '' : `${cfg.owner}/${projId}`),
+      model: entry.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash',
+      turnCount: turns.length,
+      created: entry.created || nowIso,
+      updated: nowIso,
+      folderPath,
+      metaPath,
+      transcriptPath,
+      markdownPath,
+    });
+
+    // Ensure project entry exists in state.aiRepo.projects
+    const filesToCommit = [];
+    const projExists = (state.aiRepo.projects || []).some(
+      (p) => String(p.id || '').toLowerCase() === projId.toLowerCase()
+    );
+    if (!projExists) {
+      const newProjObj = {
+        id: projId,
+        name: linkedProj?.name || projId,
+        repo: updatedConv.repo,
+        protected: isRepoProtected(projId) || isRepoProtected(updatedConv.repo),
+        defaultModel: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
+        notes: linkedProj?.notes || '',
+        folderPath: `projects/${projId}`,
+        materials: [
+          {
+            name: 'README.md',
+            path: `projects/${projId}/_materials/README.md`,
+            size: 0,
+          },
+        ],
+        conversationCount: 1,
+        lastUpdated: nowIso,
+      };
+      state.aiRepo.projects = [newProjObj, ...(state.aiRepo.projects || [])];
+      filesToCommit.push(
+        {
+          path: `projects/${projId}/_project.json`,
+          content:
+            JSON.stringify(
+              {
+                id: newProjObj.id,
+                name: newProjObj.name,
+                repo: newProjObj.repo,
+                protected: newProjObj.protected,
+                defaultModel: newProjObj.defaultModel,
+                notes: newProjObj.notes,
+              },
+              null,
+              2
+            ) + '\n',
+        },
+        {
+          path: `projects/${projId}/_materials/README.md`,
+          content: `# ${newProjObj.name} — Project Materials\n\nShared context, architecture notes, and references for all conversations in \`${newProjObj.name}\`.\n`,
+        }
+      );
+    }
+
+    const existingIdx = (state.aiRepo.conversations || []).findIndex((c) => c.id === updatedConv.id);
+    if (existingIdx >= 0) state.aiRepo.conversations[existingIdx] = updatedConv;
+    else state.aiRepo.conversations = [updatedConv, ...(state.aiRepo.conversations || [])];
+    syncChatsIndexFromAiRepo();
+
+    const jsonlStr = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
+    const mdStr =
+      turns.length > 0 ? renderTurnsToMarkdownMirror(updatedConv, turns) : `# ${updatedConv.title}\n\n${markdownBody || ''}\n`;
+    const metaPayload = {
+      id: updatedConv.id,
+      title: updatedConv.title,
+      project: updatedConv.project,
+      repo: updatedConv.repo,
+      status: updatedConv.status,
+      model: updatedConv.model,
+      tags: updatedConv.tags,
+      pinned: updatedConv.pinned,
+      archived: updatedConv.archived,
+      antigravityId: updatedConv.antigravityId,
+      turnCount: turns.length,
+      summary: updatedConv.summary,
+      created: updatedConv.created,
+      updated: updatedConv.updated,
+    };
+
+    state.aiRepo.loadedTranscripts[updatedConv.id] = { turns, markdown: mdStr, meta: updatedConv };
+    state.chatBodies[updatedConv.path] = { raw: mdStr, meta: updatedConv, body: mdStr };
+
+    const indexJsonStr = JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n';
+    filesToCommit.push(
+      { path: metaPath, content: JSON.stringify(metaPayload, null, 2) + '\n' },
+      { path: transcriptPath, content: jsonlStr },
+      { path: markdownPath, content: mdStr },
+      { path: 'index.json', content: indexJsonStr }
+    );
+    if (isNew) {
+      filesToCommit.push(
+        { path: `${folderPath}/artifacts/.gitkeep`, content: '' },
+        { path: `${folderPath}/attachments/.gitkeep`, content: '' },
+        { path: `${folderPath}/scratch/.gitkeep`, content: '' }
+      );
+    }
+
+    if (cfg.token) {
+      try {
+        await commitMultipleFiles({
+          owner: cfg.owner,
+          repo: cfg.repo,
+          branch: cfg.branch,
+          files: filesToCommit,
+          message: `${isNew ? 'Create' : 'Update'} AI conversation: ${updatedConv.title}`,
+          token: cfg.token,
+        });
+        toast(`Committed conversation to ${cfg.owner}/${cfg.repo}`, 'ok');
+      } catch (err) {
+        toast(`AI repo commit failed: ${err.message}`, 'err');
+      }
+    } else {
+      saveLocalDrafts();
+      toast('Saved locally (add GitHub PAT in Settings to commit to ai-conversations-UI)', 'ok');
+    }
+    return;
+  }
+
   const fullContent =
     buildFrontmatter({
       id: entry.id,
@@ -1586,10 +2146,118 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
   }
 }
 
+async function appendAiConversationTurn(conv, text, role = 'user') {
+  const clean = String(text || '').trim();
+  if (!conv || !clean) return;
+  await ensureChatLoaded(conv.id);
+  const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [], markdown: '', meta: conv };
+  const nowIso = new Date().toISOString();
+  const nextTurn = {
+    id: `turn_${loaded.turns.length + 1}`,
+    role,
+    timestamp: nowIso,
+    text: clean,
+    attachments: [],
+  };
+  const nextTurns = [...loaded.turns, nextTurn];
+  conv.turnCount = nextTurns.length;
+  conv.updated = nowIso;
+  if (!conv.summary) conv.summary = clean.slice(0, 140);
+
+  const mdStr = renderTurnsToMarkdownMirror(conv, nextTurns);
+  const jsonlStr = nextTurns.map((t) => JSON.stringify(t)).join('\n') + '\n';
+  state.aiRepo.loadedTranscripts[conv.id] = { turns: nextTurns, markdown: mdStr, meta: conv };
+  state.chatBodies[conv.path] = { raw: mdStr, meta: conv, body: mdStr };
+
+  const idx = (state.aiRepo.conversations || []).findIndex((c) => c.id === conv.id);
+  if (idx >= 0) state.aiRepo.conversations[idx] = conv;
+  else state.aiRepo.conversations = [conv, ...(state.aiRepo.conversations || [])];
+  syncChatsIndexFromAiRepo();
+  renderAll();
+
+  const cfg = getAiRepoConfig();
+  if (cfg.token && conv.repoSource === 'ai-repo') {
+    const metaPayload = {
+      id: conv.id,
+      title: conv.title,
+      project: conv.project,
+      repo: conv.repo,
+      status: conv.status,
+      model: conv.model,
+      tags: conv.tags || [],
+      pinned: Boolean(conv.pinned),
+      archived: Boolean(conv.archived),
+      antigravityId: conv.antigravityId || '',
+      turnCount: nextTurns.length,
+      summary: conv.summary || '',
+      created: conv.created || nowIso,
+      updated: nowIso,
+    };
+    try {
+      await commitMultipleFiles({
+        owner: cfg.owner,
+        repo: cfg.repo,
+        branch: cfg.branch,
+        files: [
+          { path: conv.transcriptPath || `${conv.folderPath}/transcript.jsonl`, content: jsonlStr },
+          { path: conv.markdownPath || `${conv.folderPath}/conversation.md`, content: mdStr },
+          { path: conv.metaPath || `${conv.folderPath}/meta.json`, content: JSON.stringify(metaPayload, null, 2) + '\n' },
+          { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
+        ],
+        message: `Append message to AI conversation: ${conv.title}`,
+        token: cfg.token,
+      });
+      toast(`Saved turn to ${cfg.owner}/${cfg.repo}`, 'ok');
+    } catch (err) {
+      toast(`Failed to push message: ${err.message}`, 'err');
+    }
+  } else {
+    saveLocalDrafts();
+    toast('Appended locally (connect GitHub PAT in Settings to commit live)', 'ok');
+  }
+}
+
 async function deleteChatEntry(entry) {
   if (!entry) return;
-  const ok = window.confirm(`Delete conversation "${entry.title}"?`);
+  const ok = window.confirm(`Delete conversation "${entry.title}" and its folder?`);
   if (!ok) return;
+
+  if (entry.repoSource === 'ai-repo') {
+    state.aiRepo.conversations = (state.aiRepo.conversations || []).filter((c) => c.id !== entry.id);
+    delete state.aiRepo.loadedTranscripts[entry.id];
+    delete state.chatBodies[entry.path];
+    if (state.selectedChatId === entry.id) {
+      state.selectedChatId = state.aiRepo.conversations[0]?.id || null;
+    }
+    syncChatsIndexFromAiRepo();
+    renderAll();
+
+    const cfg = getAiRepoConfig();
+    if (cfg.token && entry.folderPath) {
+      try {
+        const blobs = await listRepoTreeRecursive({
+          owner: cfg.owner,
+          repo: cfg.repo,
+          branch: cfg.branch,
+          prefix: entry.folderPath,
+          token: cfg.token,
+        });
+        await commitMultipleFiles({
+          owner: cfg.owner,
+          repo: cfg.repo,
+          branch: cfg.branch,
+          files: [{ path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' }],
+          deletePaths: blobs.map((b) => b.path),
+          message: `Delete AI conversation: ${entry.title}`,
+          token: cfg.token,
+        });
+        toast(`Deleted "${entry.title}" from ${cfg.owner}/${cfg.repo}`, 'ok');
+      } catch (err) {
+        toast(`Failed to delete from GitHub: ${err.message}`, 'err');
+      }
+    }
+    return;
+  }
 
   state.chatsIndexDoc.chats = (state.chatsIndexDoc.chats || []).filter((c) => c.id !== entry.id);
   delete state.chatBodies[entry.path];
@@ -1686,7 +2354,7 @@ function renderSidebarAndChrome() {
     home: 'Home',
     projects: 'Projects',
     tasks: 'Tasks',
-    chats: 'Code Conversations',
+    chats: 'AI Conversations',
   };
   document.getElementById('topbarTitle').textContent = titles[state.view] || 'Work Hub';
 
@@ -1900,14 +2568,14 @@ function renderHomeView(container) {
 
         <button type="button" class="glass-card interactive bento-metric-card" data-jump="chats">
           <div class="bento-card-top">
-            <span class="bento-kicker">Code Conversations</span>
+            <span class="bento-kicker">AI Conversations</span>
             <span style="color:var(--text-muted);font-size:12px;" aria-hidden="true">↗</span>
           </div>
           <div class="bento-main-row">
             <span class="bento-big">${chats.length}</span>
-            <span class="muted-chip">${chats.length ? 'Markdown' : 'AI Repo Ready'}</span>
+            <span class="badge ${state.aiRepo.connected ? 'badge-active' : ''}">${state.aiRepo.connected ? 'Repo Live' : 'AI Repo'}</span>
           </div>
-          <span class="bento-sub">${chats.length ? escapeHtml(chats[0].title) : 'Ready for AI Conversations repo'}</span>
+          <span class="bento-sub">${chats.length ? escapeHtml(chats[0].title) : escapeHtml(`${state.settings.aiRepoOwner || 'ravvel12233'}/${state.settings.aiRepoName || 'ai-conversations-UI'}`)}</span>
         </button>
       </div>
     </section>
@@ -1955,7 +2623,7 @@ function renderHomeView(container) {
         ? `
     <section class="home-section">
       <div class="section-head">
-        <h2>Recent Code Conversations</h2>
+        <h2>Recent AI Conversations</h2>
         <div style="display:flex;gap:4px;">
           <button type="button" class="btn btn-ghost btn-xs" id="homeNewChatBtn">+&nbsp;New</button>
           <button type="button" class="btn btn-ghost btn-xs" data-jump="chats">All (${chats.length})&nbsp;→</button>
@@ -4366,17 +5034,18 @@ async function createQuickTask({ title, kind = 'task', projectId = '', priority 
 }
 
 // ============================================================================
-// View 4: Code Conversations Full Workspace (Step 6) + Right AI Chats Side Panel
+// View 4: AI Conversations Full Workspace (Step 6) + Right AI Chats Side Panel
 // ============================================================================
 function getFilteredChats(query, status = 'all') {
   const q = String(query || '').trim().toLowerCase();
+  const activeProj = state.aiRepo.activeProjectFilter || state.scopeProjectId || '';
   return (state.chatsIndexDoc.chats || []).filter((c) => {
-    if (state.scopeProjectId && String(c.project || '').toLowerCase() !== state.scopeProjectId.toLowerCase()) {
+    if (activeProj && String(c.project || '').toLowerCase() !== activeProj.toLowerCase()) {
       return false;
     }
     if (status !== 'all' && (c.status || 'active') !== status) return false;
     if (q) {
-      const hay = `${c.title} ${c.summary || ''} ${c.project || ''} ${(c.tags || []).join(' ')}`.toLowerCase();
+      const hay = `${c.title} ${c.summary || ''} ${c.project || ''} ${c.model || ''} ${(c.tags || []).join(' ')}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -4390,9 +5059,9 @@ function buildExecutionPromptForChat(chat, body) {
     .slice(0, 8);
 
   return [
-    `# Execute Plan / Code Conversation: ${chat.title}`,
-    proj ? `- **Project / Repo:** ${proj.repo} (${proj.htmlUrl || 'local'})` : `- **Project:** ${chat.project || 'general'}`,
-    `- **Status:** ${chat.status || 'plan'} · **Updated:** ${chat.updated || todayKey()}`,
+    `# Execute Plan / AI Conversation: ${chat.title}`,
+    proj ? `- **Project / Repo:** ${proj.repo} (${proj.htmlUrl || 'local'})` : `- **Project:** ${chat.project || '_general'}`,
+    `- **Status:** ${chat.status || 'active'} · **Model:** ${chat.model || 'google/gemini-2.5-flash'} · **Updated:** ${String(chat.updated || todayKey()).slice(0, 10)}`,
     openTasks.length ? `\n## Linked Open Work Tasks\n${openTasks.map((t) => `- [ ] [${t.priority}] ${t.title}`).join('\n')}` : '',
     `\n## Conversation / Plan Content\n${body || ''}`,
   ]
@@ -4400,56 +5069,341 @@ function buildExecutionPromptForChat(chat, body) {
     .join('\n');
 }
 
+function renderAiTurnsHtml(turns) {
+  if (!turns || !turns.length) {
+    return '<div class="empty-state">No turns recorded in this conversation yet. Append a message below to commit turn 1.</div>';
+  }
+  return turns
+    .map((t) => {
+      const isUser = t.role === 'user';
+      const tsLabel = t.timestamp ? String(t.timestamp).replace('T', ' ').slice(0, 16) : '';
+      const tools = Array.isArray(t.toolCalls) ? t.toolCalls : [];
+      const atts = Array.isArray(t.attachments) ? t.attachments : [];
+      return `
+        <article class="ai-turn ${isUser ? 'role-user' : 'role-assistant'}">
+          <div class="ai-turn-head">
+            <span class="ai-turn-role">${isUser ? 'You' : escapeHtml(t.model || 'Assistant')}</span>
+            <span>${escapeHtml(tsLabel)}</span>
+          </div>
+          ${
+            !isUser && t.thinking
+              ? `<details class="ai-turn-details">
+                  <summary>Thinking notes</summary>
+                  <div class="ai-turn-details-body">${escapeHtml(t.thinking)}</div>
+                </details>`
+              : ''
+          }
+          ${
+            !isUser && tools.length
+              ? `<details class="ai-turn-details">
+                  <summary>Tool calls (${tools.length})</summary>
+                  <div class="ai-tool-chips">
+                    ${tools
+                      .map(
+                        (tc) =>
+                          `<span class="muted-chip" title="${escapeHtml(tc.summary || tc.name)}">${escapeHtml(tc.name)}${
+                            tc.summary ? `: ${escapeHtml(tc.summary.slice(0, 34))}` : ''
+                          }</span>`
+                      )
+                      .join('')}
+                  </div>
+                </details>`
+              : ''
+          }
+          ${
+            atts.length
+              ? `<div class="ai-files-grid">
+                  ${atts.map((a) => `<span class="muted-chip">📎 ${escapeHtml(a)}</span>`).join('')}
+                </div>`
+              : ''
+          }
+          <div class="md-content">${renderMarkdown(t.text || '')}</div>
+        </article>`;
+    })
+    .join('');
+}
+
 function renderFullChatsView(container) {
+  const cfg = getAiRepoConfig();
+  const repoSlug = `${cfg.owner}/${cfg.repo}`;
+  const groupedProjects = getAiProjectsGrouped();
+  const activeProjFilter = state.aiRepo.activeProjectFilter || '';
+  const allConvsCount = (state.chatsIndexDoc.chats || []).length;
+
   const chats = getFilteredChats(state.chatFilter.query, state.chatFilter.status);
   const selected = chats.find((c) => c.id === state.selectedChatId) || chats[0] || null;
   if (selected && selected.id !== state.selectedChatId) {
     state.selectedChatId = selected.id;
+    state.aiRepo.activeFilePath = '';
   }
-  const loaded = selected ? state.chatBodies[selected.path] : null;
-  if (selected && !loaded) {
+
+  const loadedAi = selected && selected.repoSource === 'ai-repo' ? state.aiRepo.loadedTranscripts[selected.id] : null;
+  const loadedLegacy = selected ? state.chatBodies[selected.path] : null;
+  if (selected && ((selected.repoSource === 'ai-repo' && !loadedAi) || (!selected.repoSource && !loadedLegacy))) {
     ensureChatLoaded(selected.id).then(() => {
       if (state.view === 'chats') renderFullChatsView(container);
     });
   }
 
+  const selectedProjMeta = selected
+    ? groupedProjects.all.find((p) => String(p.id || '').toLowerCase() === String(selected.project || '').toLowerCase()) || null
+    : null;
+  const isSelectedProtected = selected ? isRepoProtected(selected.project) || isRepoProtected(selected.repo) : false;
+
+  const detailTab = state.aiRepo.activeDetailTab || 'transcript';
+  const artifacts = selected?.artifacts || [];
+  const attachments = selected?.attachments || [];
+  const projMaterials = selectedProjMeta?.materials || [];
+  const globalRules = state.aiRepo.global?.rules || [];
+  const globalSkills = state.aiRepo.global?.skills || [];
+
+  const renderProjectRow = (p) => {
+    const isAct = activeProjFilter.toLowerCase() === String(p.id || '').toLowerCase();
+    const stMeta = p.id === '_general' ? { color: '#94a3b8' } : getProjectStatusMeta(p.id);
+    return `
+      <div class="ai-proj-row ${isAct ? 'active' : ''}" role="button" tabindex="0" data-ai-proj-filter="${escapeHtml(p.id)}">
+        <span class="lang-dot" style="background:${stMeta.color};width:6px;height:6px;" aria-hidden="true"></span>
+        <span class="ai-proj-row-name">${escapeHtml(p.name || p.id)}${p.protected ? ' 🔒' : ''}</span>
+        <span class="muted-chip" style="padding:0 5px;font-size:10px;">${p.conversationCount || 0}</span>
+        <button type="button" class="ai-proj-row-add" data-new-chat-proj="${escapeHtml(p.id)}" title="New conversation in ${escapeHtml(p.name || p.id)}" aria-label="New conversation in ${escapeHtml(p.name || p.id)}">+</button>
+      </div>`;
+  };
+
+  let detailBodyHtml = '';
+  if (selected) {
+    if (detailTab === 'transcript') {
+      const bodyHtml =
+        selected.repoSource === 'ai-repo'
+          ? loadedAi
+            ? loadedAi.turns.length
+              ? renderAiTurnsHtml(loadedAi.turns)
+              : `<div class="md-content">${renderMarkdown(loadedAi.markdown || '')}</div>`
+            : '<div class="empty-state">Loading transcript from GitHub…</div>'
+          : `<div class="md-content">${
+              loadedLegacy ? renderMarkdown(loadedLegacy.body) : '<p style="color:var(--text-muted);">Loading conversation…</p>'
+            }</div>`;
+      detailBodyHtml = `
+        <div class="chat-detail-scroll" id="aiTurnsScroll">${bodyHtml}</div>
+        <form class="ai-composer-bar" id="aiAppendForm">
+          <textarea class="glass-input" id="aiAppendInput" rows="1" placeholder="Append a message / note to commit to ${escapeHtml(repoSlug)}… (Phase 3 will stream OpenRouter Gemini/Claude/GPT live here)" aria-label="Append message"></textarea>
+          <button type="submit" class="btn btn-primary btn-sm">Send &amp; Commit</button>
+        </form>
+      `;
+    } else if (detailTab === 'artifacts') {
+      const allConvFiles = [
+        ...artifacts.map((a) => ({ ...a, kind: 'artifact' })),
+        ...attachments.map((a) => ({ ...a, kind: 'attachment' })),
+      ];
+      const activePath =
+        state.aiRepo.activeFilePath && allConvFiles.some((f) => f.path === state.aiRepo.activeFilePath)
+          ? state.aiRepo.activeFilePath
+          : allConvFiles[0]?.path || '';
+      const activeFileObj = allConvFiles.find((f) => f.path === activePath) || null;
+      let previewHtml = '<div class="empty-state">No artifacts or attachments in this conversation folder yet.</div>';
+
+      if (activeFileObj) {
+        if (activeFileObj.kind === 'attachment' && /\.(png|jpe?g|webp|gif)$/i.test(activeFileObj.name)) {
+          const cachedImg = state.aiRepo.loadedImages[activeFileObj.path];
+          if (!cachedImg) {
+            loadAiRepoAttachmentImage(activeFileObj.path).then(() => {
+              if (state.view === 'chats') renderFullChatsView(container);
+            });
+          }
+          previewHtml = `
+            <div class="ai-file-preview-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <strong style="font-size:12.5px;">📎 ${escapeHtml(activeFileObj.name)}</strong>
+                <span class="muted-chip">${Math.round((activeFileObj.size || 0) / 1024)} KB</span>
+              </div>
+              ${
+                cachedImg
+                  ? `<img class="ai-attachment-img" src="${cachedImg}" alt="${escapeHtml(activeFileObj.name)}" />`
+                  : '<p style="color:var(--text-muted);font-size:12.5px;">Loading image from private repository…</p>'
+              }
+            </div>`;
+        } else {
+          const cachedMd = state.aiRepo.loadedFiles[activeFileObj.path];
+          if (cachedMd === undefined) {
+            loadAiRepoTextFile(activeFileObj.path).then(() => {
+              if (state.view === 'chats') renderFullChatsView(container);
+            });
+          }
+          previewHtml = `
+            <div class="ai-file-preview-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <strong style="font-size:12.5px;">📄 ${escapeHtml(activeFileObj.name)}</strong>
+                <span class="muted-chip">${escapeHtml(activeFileObj.path)}</span>
+              </div>
+              <div class="md-content">${
+                cachedMd !== undefined
+                  ? renderMarkdown(parseFrontmatter(cachedMd).body || cachedMd)
+                  : '<p style="color:var(--text-muted);">Loading artifact…</p>'
+              }</div>
+            </div>`;
+        }
+      }
+
+      detailBodyHtml = `
+        <div class="chat-detail-scroll">
+          ${
+            allConvFiles.length
+              ? `<div class="ai-files-grid">
+                  ${allConvFiles
+                    .map(
+                      (f) => `
+                    <button type="button" class="ai-file-chip ${f.path === activePath ? 'active' : ''}" data-pick-ai-file="${escapeHtml(f.path)}">
+                      <span>${f.kind === 'attachment' ? '📎' : '📄'}</span>
+                      <span>${escapeHtml(f.name)}</span>
+                    </button>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+          ${previewHtml}
+        </div>
+      `;
+    } else {
+      const allMatFiles = [
+        ...projMaterials.map((m) => ({ ...m, group: `Project (${selected.project})` })),
+        ...globalRules.map((r) => ({ ...r, group: 'Global Rule' })),
+        ...globalSkills.map((sk) => ({ ...sk, group: 'Global Skill' })),
+      ];
+      const activePath =
+        state.aiRepo.activeFilePath && allMatFiles.some((f) => f.path === state.aiRepo.activeFilePath)
+          ? state.aiRepo.activeFilePath
+          : allMatFiles[0]?.path || '';
+      const activeMat = allMatFiles.find((f) => f.path === activePath) || null;
+      let previewHtml = '<div class="empty-state">No project materials or global skills indexed yet.</div>';
+
+      if (activeMat) {
+        const cached = state.aiRepo.loadedFiles[activeMat.path];
+        if (cached === undefined) {
+          loadAiRepoTextFile(activeMat.path).then(() => {
+            if (state.view === 'chats') renderFullChatsView(container);
+          });
+        }
+        previewHtml = `
+          <div class="ai-file-preview-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <strong style="font-size:12.5px;">${escapeHtml(activeMat.name)}</strong>
+              <span class="badge">${escapeHtml(activeMat.group)}</span>
+            </div>
+            <div class="md-content">${
+              cached !== undefined
+                ? renderMarkdown(parseFrontmatter(cached).body || cached)
+                : '<p style="color:var(--text-muted);">Loading material…</p>'
+            }</div>
+          </div>`;
+      }
+
+      detailBodyHtml = `
+        <div class="chat-detail-scroll">
+          <div style="font-size:11.5px;color:var(--text-muted);">
+            Scope lock: bound to <strong>${escapeHtml(selected.project || '_general')}</strong> + <code>_global/</code> (${globalSkills.length} skill${globalSkills.length === 1 ? '' : 's'}, ${globalRules.length} rule${globalRules.length === 1 ? '' : 's'})
+          </div>
+          ${
+            allMatFiles.length
+              ? `<div class="ai-files-grid">
+                  ${allMatFiles
+                    .map(
+                      (f) => `
+                    <button type="button" class="ai-file-chip ${f.path === activePath ? 'active' : ''}" data-pick-ai-file="${escapeHtml(f.path)}">
+                      <span class="muted-chip" style="padding:0 5px;font-size:10px;">${escapeHtml(f.group)}</span>
+                      <span>${escapeHtml(f.name)}</span>
+                    </button>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+          ${previewHtml}
+        </div>
+      `;
+    }
+  } else {
+    const statusHint =
+      state.aiRepo.source === 'needs-pat'
+        ? `Add your Fine-Grained GitHub PAT in Settings to connect private repo <strong>${escapeHtml(repoSlug)}</strong>.`
+        : state.aiRepo.source === 'missing'
+        ? `Push <strong>${escapeHtml(repoSlug)}</strong> to GitHub (or open Settings → AI Conversations to check the repo name).`
+        : state.aiRepo.errorMsg
+        ? escapeHtml(state.aiRepo.errorMsg)
+        : `No conversations in this filter yet. Click <strong>+ New</strong> to start one inside <strong>${escapeHtml(
+            activeProjFilter || 'any project'
+          )}</strong>.`;
+    detailBodyHtml = `
+      <div class="empty-state" style="margin:auto 0;">
+        <p style="margin:0;">${statusHint}</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+          <button type="button" class="btn btn-primary btn-sm" id="emptyNewChatBtn">+&nbsp;New Conversation</button>
+          <button type="button" class="btn btn-sm" id="emptyAiSettingsBtn">AI Repo Settings</button>
+        </div>
+      </div>
+    `;
+  }
+
   container.innerHTML = `
-    <h2 class="mobile-view-title">Code Conversations</h2>
+    <h2 class="mobile-view-title">AI Conversations</h2>
     <div class="chats-workspace">
       <section class="glass-card chats-list-pane">
         <div class="section-head">
-          <h2>Conversations (${chats.length})</h2>
-          <button class="btn btn-primary btn-xs" id="fullNewChatBtn">+ New</button>
+          <h2>AI Conversations (${chats.length})</h2>
+          <div style="display:flex;gap:5px;">
+            <button type="button" class="btn btn-ghost btn-xs" id="aiSidebarNewProjBtn" title="Create new GitHub project">+&nbsp;Project</button>
+            <button type="button" class="btn btn-primary btn-xs" id="fullNewChatBtn">+&nbsp;New</button>
+          </div>
         </div>
-        <input type="search" id="fullChatSearch" class="glass-input" placeholder="Search code conversations..." value="${escapeHtml(
+
+        <div class="ai-repo-strip">
+          <span class="ai-repo-strip-left">
+            <span class="status-led ${state.aiRepo.connected ? 'connected' : state.aiRepo.source === 'error' ? 'error' : ''}" aria-hidden="true"></span>
+            <span class="ai-repo-strip-slug" title="${escapeHtml(repoSlug)}">${escapeHtml(repoSlug)}</span>
+          </span>
+          <button type="button" class="btn btn-ghost btn-xs" id="aiRepoSettingsMiniBtn" style="min-height:22px;padding:2px 6px;">Config</button>
+        </div>
+
+        <div class="ai-proj-tree" aria-label="Projects">
+          <button type="button" class="ai-proj-row ${!activeProjFilter ? 'active' : ''}" data-ai-proj-filter="">
+            <span class="ai-proj-row-name">All Projects</span>
+            <span class="muted-chip" style="padding:0 5px;font-size:10px;">${allConvsCount}</span>
+          </button>
+          ${groupedProjects.active.map(renderProjectRow).join('')}
+          ${
+            groupedProjects.other.length
+              ? `
+            <button type="button" class="ai-proj-other-toggle" id="toggleOtherAiProjectsBtn" aria-expanded="${state.aiRepo.otherProjectsExpanded}">
+              <span>Other Repositories (${groupedProjects.other.length})</span>
+              <span aria-hidden="true">${state.aiRepo.otherProjectsExpanded ? '▾' : '▸'}</span>
+            </button>
+            ${state.aiRepo.otherProjectsExpanded ? groupedProjects.other.map(renderProjectRow).join('') : ''}
+          `
+              : ''
+          }
+        </div>
+
+        <input type="search" id="fullChatSearch" class="glass-input" placeholder="Search AI conversations&hellip;" value="${escapeHtml(
           state.chatFilter.query
         )}" />
-        <div class="pill-tabs">
-          ${['all', 'plan', 'active', 'executed', 'draft']
-            .map(
-              (s) =>
-                `<button class="pill-tab ${state.chatFilter.status === s ? 'active' : ''}" data-c-status="${s}">${
-                  s[0].toUpperCase() + s.slice(1)
-                }</button>`
-            )
-            .join('')}
-        </div>
+
         <div class="chats-scroll">
           ${
             chats
               .map(
                 (c) => `
-            <button class="chat-item ${selected && selected.id === c.id ? 'active' : ''}" data-select-chat="${escapeHtml(c.id)}">
-              <div class="chat-item-title">${escapeHtml(c.title)}</div>
-              <div class="chat-item-summary">${escapeHtml(c.summary || c.path)}</div>
+            <button type="button" class="chat-item ${selected && selected.id === c.id ? 'active' : ''}" data-select-chat="${escapeHtml(c.id)}">
+              <div class="chat-item-title">${c.pinned ? '★ ' : ''}${escapeHtml(c.title)}</div>
+              <div class="chat-item-summary">${escapeHtml(c.summary || c.folderPath || c.path)}</div>
               <div class="chat-item-meta">
-                <span class="badge"><span class="lang-dot" style="background:${getProjectStatusMeta(c.project).color};width:6px;height:6px;"></span>${escapeHtml(c.project || 'general')}</span>
-                <span class="badge">${escapeHtml(c.status || 'active')}</span>
-                <span>${escapeHtml(c.updated || '')}</span>
+                <span class="badge"><span class="lang-dot" style="background:${getProjectStatusMeta(c.project).color};width:6px;height:6px;"></span>${escapeHtml(c.project || '_general')}</span>
+                ${c.turnCount ? `<span>${c.turnCount} turns</span>` : ''}
+                ${c.artifacts?.length ? `<span>📄 ${c.artifacts.length}</span>` : ''}
+                ${c.attachments?.length ? `<span>📎 ${c.attachments.length}</span>` : ''}
+                <span>${escapeHtml(String(c.updated || '').slice(0, 10))}</span>
               </div>
             </button>`
               )
-              .join('') || '<div class="empty-state">No conversations found.</div>'
+              .join('') || '<div class="empty-state" style="padding:16px;">No conversations in this project yet.</div>'
           }
         </div>
       </section>
@@ -4459,60 +5413,111 @@ function renderFullChatsView(container) {
           selected
             ? `
           <div class="section-head" style="flex-wrap:wrap;">
-            <div>
-              <h2 style="font-size:16px;">${escapeHtml(selected.title)}</h2>
+            <div style="min-width:0;flex:1;">
+              <h2 style="font-size:16px;margin-bottom:4px;">${escapeHtml(selected.title)}</h2>
               <div class="task-meta">
-                <span class="badge ${getProjectStatusMeta(selected.project).badgeClass}"><span class="lang-dot" style="background:${getProjectStatusMeta(selected.project).color};width:6px;height:6px;"></span>${escapeHtml(selected.project || 'general')}</span>
+                <span class="badge ${getProjectStatusMeta(selected.project).badgeClass}"><span class="lang-dot" style="background:${getProjectStatusMeta(selected.project).color};width:6px;height:6px;"></span>${escapeHtml(selected.project || '_general')}</span>
+                ${isSelectedProtected ? '<span class="badge badge-hold" title="Write-locked read-only repository">🔒 Protected</span>' : ''}
+                ${selected.model ? `<span class="muted-chip">${escapeHtml(selected.model)}</span>` : ''}
                 <span class="badge">${escapeHtml(selected.status || 'active')}</span>
-                <span class="muted-chip">${escapeHtml(selected.path)}</span>
                 ${(selected.tags || []).map((tg) => `<span class="muted-chip">#${escapeHtml(tg)}</span>`).join('')}
               </div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button class="btn btn-sm" id="editSelectedChatBtn">Edit</button>
-              <button class="btn btn-ghost btn-sm" id="extractChatTaskBtn">+ To Task</button>
-              <button class="btn btn-danger btn-sm" id="deleteSelectedChatBtn">Delete</button>
+              <button type="button" class="btn btn-sm" id="editSelectedChatBtn">Edit</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="extractChatTaskBtn">+&nbsp;Task</button>
+              <button type="button" class="btn btn-danger btn-sm" id="deleteSelectedChatBtn">Delete</button>
             </div>
           </div>
 
-          <!-- Step 6: Execute Plan / Antigravity-Style Runner Strip -->
           <div class="chat-exec-bar">
-            <span style="font-size:11.5px;color:var(--text-muted);font-weight:600;">Run:</span>
-            <button class="btn btn-primary btn-xs" id="copyExecPromptBtn">Copy Prompt</button>
-            <button class="btn btn-xs" id="dispatchWorkflowBtn">Run Workflow</button>
-            <button class="btn btn-xs" id="sendLocalRunnerBtn">Local Runner</button>
+            <div class="pill-tabs" role="tablist">
+              <button type="button" class="pill-tab ${detailTab === 'transcript' ? 'active' : ''}" data-ai-detail-tab="transcript">Transcript (${loadedAi?.turns?.length ?? selected.turnCount ?? 0})</button>
+              <button type="button" class="pill-tab ${detailTab === 'artifacts' ? 'active' : ''}" data-ai-detail-tab="artifacts">Artifacts &amp; Files (${artifacts.length + attachments.length})</button>
+              <button type="button" class="pill-tab ${detailTab === 'materials' ? 'active' : ''}" data-ai-detail-tab="materials">Materials &amp; Skills (${projMaterials.length + globalSkills.length + globalRules.length})</button>
+            </div>
+            <div style="margin-left:auto;display:flex;gap:5px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-xs" id="copyExecPromptBtn">Copy Prompt</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="dispatchWorkflowBtn">Re-Index</button>
+            </div>
           </div>
-
-          <div class="md-content">
-            ${loaded ? renderMarkdown(loaded.body) : '<p style="color:var(--text-muted);">Loading conversation...</p>'}
-          </div>
+          ${detailBodyHtml}
         `
-            : '<div class="empty-state">No code conversations yet.<br/>Click <strong>+ New</strong> or connect your <strong>AI Conversations</strong> GitHub repo later.</div>'
+            : detailBodyHtml
         }
       </section>
     </div>
   `;
 
-  container.querySelector('#fullNewChatBtn')?.addEventListener('click', () => openChatEditorModal(null));
+  container.querySelector('#fullNewChatBtn')?.addEventListener('click', () =>
+    openChatEditorModal(null, state.aiRepo.activeProjectFilter || '')
+  );
+  container.querySelector('#emptyNewChatBtn')?.addEventListener('click', () =>
+    openChatEditorModal(null, state.aiRepo.activeProjectFilter || '')
+  );
+  container.querySelector('#aiSidebarNewProjBtn')?.addEventListener('click', () => openNewProjectModal());
+  container.querySelector('#aiRepoSettingsMiniBtn')?.addEventListener('click', () => openSettingsModal('ai'));
+  container.querySelector('#emptyAiSettingsBtn')?.addEventListener('click', () => openSettingsModal('ai'));
+
+  container.querySelector('#toggleOtherAiProjectsBtn')?.addEventListener('click', () => {
+    state.aiRepo.otherProjectsExpanded = !state.aiRepo.otherProjectsExpanded;
+    renderFullChatsView(container);
+  });
+
+  container.querySelectorAll('[data-new-chat-proj]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openChatEditorModal(null, btn.dataset.newChatProj);
+    });
+  });
+
+  container.querySelectorAll('[data-ai-proj-filter]').forEach((row) => {
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('[data-new-chat-proj]')) return;
+      state.aiRepo.activeProjectFilter = row.dataset.aiProjFilter || '';
+      renderFullChatsView(container);
+    });
+  });
+
   container.querySelector('#fullChatSearch')?.addEventListener('input', (e) => {
     state.chatFilter.query = e.target.value;
     renderFullChatsView(container);
   });
-  container.querySelectorAll('[data-c-status]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.chatFilter.status = btn.dataset.cStatus;
-      renderFullChatsView(container);
-    });
-  });
+
   container.querySelectorAll('[data-select-chat]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       state.selectedChatId = btn.dataset.selectChat;
+      state.aiRepo.activeFilePath = '';
       await ensureChatLoaded(state.selectedChatId);
       renderFullChatsView(container);
     });
   });
 
+  container.querySelectorAll('[data-ai-detail-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.aiRepo.activeDetailTab = btn.dataset.aiDetailTab;
+      state.aiRepo.activeFilePath = '';
+      renderFullChatsView(container);
+    });
+  });
+
+  container.querySelectorAll('[data-pick-ai-file]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.aiRepo.activeFilePath = btn.dataset.pickAiFile;
+      renderFullChatsView(container);
+    });
+  });
+
   if (selected) {
+    container.querySelector('#aiAppendForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const inp = container.querySelector('#aiAppendInput');
+      const text = inp?.value.trim() || '';
+      if (!text) return;
+      inp.value = '';
+      await appendAiConversationTurn(selected, text, 'user');
+    });
+
     container.querySelector('#editSelectedChatBtn')?.addEventListener('click', async () => {
       await ensureChatLoaded(selected.id);
       openChatEditorModal(selected);
@@ -4523,59 +5528,35 @@ function renderFullChatsView(container) {
     container.querySelector('#extractChatTaskBtn')?.addEventListener('click', () => {
       openTaskModal({
         title: `Follow up: ${selected.title}`,
-        projectId: selected.project || '',
+        projectId: selected.project === '_general' ? '' : selected.project || '',
         kind: 'task',
         priority: 'medium',
-        notes: `Source chat: ${selected.path}`,
+        notes: `Source AI conversation: ${selected.folderPath || selected.path}`,
       });
     });
     container.querySelector('#copyExecPromptBtn')?.addEventListener('click', async () => {
       await ensureChatLoaded(selected.id);
       const prompt = buildExecutionPromptForChat(selected, state.chatBodies[selected.path]?.body || '');
       await navigator.clipboard.writeText(prompt);
-      toast('Copied Antigravity execution prompt to clipboard!');
+      toast('Copied AI conversation context to clipboard!');
     });
     container.querySelector('#dispatchWorkflowBtn')?.addEventListener('click', async () => {
-      const { owner, repo, branch, token, defaultWorkflowFile } = state.settings;
-      if (!token) {
-        toast('Add a GitHub PAT in Settings to dispatch workflows.', 'err');
-        openSettingsModal('automation');
+      if (!cfg.token) {
+        toast('Add a GitHub PAT in Settings to trigger index rebuild.', 'err');
+        openSettingsModal('github');
         return;
       }
       try {
         await dispatchGitHubWorkflow({
-          owner,
-          repo,
-          workflowFile: defaultWorkflowFile || 'sync-chats-index.yml',
-          ref: branch || 'main',
-          token,
+          owner: cfg.owner,
+          repo: cfg.repo,
+          workflowFile: 'rebuild-index.yml',
+          ref: cfg.branch || 'main',
+          token: cfg.token,
         });
-        toast(`Dispatched workflow ${defaultWorkflowFile} on ${owner}/${repo}!`);
+        toast(`Dispatched rebuild-index.yml on ${repoSlug}!`);
       } catch (err) {
         toast(err.message, 'err');
-      }
-    });
-    container.querySelector('#sendLocalRunnerBtn')?.addEventListener('click', async () => {
-      const url = (state.settings.runnerWebhookUrl || '').trim();
-      if (!url) {
-        toast('Configure a Local Runner Webhook URL in Settings → Automation first.', 'err');
-        openSettingsModal('automation');
-        return;
-      }
-      await ensureChatLoaded(selected.id);
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat: selected,
-            prompt: buildExecutionPromptForChat(selected, state.chatBodies[selected.path]?.body || ''),
-          }),
-        });
-        if (!res.ok) throw new Error(`Runner HTTP ${res.status}`);
-        toast('Sent plan to Local Runner!');
-      } catch (err) {
-        toast(`Local runner error: ${err.message}`, 'err');
       }
     });
   }
@@ -5560,69 +6541,97 @@ function openProjectModal(existing) {
   });
 }
 
-function openChatEditorModal(existing) {
+function openChatEditorModal(existing, defaultProjectId = '') {
   const isEdit = Boolean(existing);
   const loadedBody = existing ? state.chatBodies[existing.path]?.body || '' : '';
-  const projects = getMergedProjects();
+  const allProjects = getAiProjectsGrouped().all;
   const c = existing || {
-    id: `chat_${todayKey().replace(/-/g, '')}_${Date.now().toString(36).slice(-4)}`,
+    id: `conv_${todayKey().replace(/-/g, '')}_${Date.now().toString(36).slice(-4)}`,
     title: '',
-    project: state.scopeProjectId || 'project_dashboard',
-    status: 'plan',
+    project: defaultProjectId || state.aiRepo.activeProjectFilter || state.scopeProjectId || 'project_dashboard',
+    status: 'active',
+    model: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
     tags: [],
     summary: '',
     updated: todayKey(),
+    repoSource: 'ai-repo',
   };
+
+  const modelOpts = [
+    ['google/gemini-2.5-flash', 'Gemini 2.5 Flash (Fast)'],
+    ['google/gemini-2.5-pro', 'Gemini 2.5 Pro (Deep)'],
+    ['anthropic/claude-sonnet-4', 'Claude Sonnet 4'],
+    ['openai/gpt-4.1', 'GPT-4.1'],
+  ];
 
   const card = openModal(`
     <div class="modal-header">
-      <h3>${isEdit ? 'Edit Code Conversation / Plan' : 'New Code Conversation / Plan'}</h3>
-      <button class="icon-btn" data-close-modal>✕</button>
+      <h3>${isEdit ? 'Edit AI Conversation' : 'New AI Conversation'}</h3>
+      <button type="button" class="icon-btn" data-close-modal>✕</button>
     </div>
     <form id="chatModalForm" class="form-grid">
       <div class="form-field full">
-        <label>Conversation / Plan Title</label>
+        <label>Conversation Title</label>
         <input type="text" class="glass-input" name="title" required value="${escapeHtml(c.title || '')}" placeholder="e.g. Auth refactor plan" />
       </div>
       <div class="form-field">
-        <label>Project</label>
+        <label>Project Folder (Derived from Repos)</label>
         <select class="glass-select" name="project">
-          <option value="general">general</option>
-          ${projects
+          <option value="_general" ${c.project === '_general' || c.project === 'general' ? 'selected' : ''}>General (Unlinked)</option>
+          ${allProjects
+            .filter((p) => p.id !== '_general')
             .map(
               (p) =>
                 `<option value="${escapeHtml(p.id)}" ${
                   String(c.project || '').toLowerCase() === p.id.toLowerCase() ? 'selected' : ''
-                }>${escapeHtml(p.name)}</option>`
+                }>${escapeHtml(p.name || p.id)}${p.protected ? ' (Protected)' : ''}</option>`
             )
             .join('')}
         </select>
       </div>
       <div class="form-field">
+        <label>Model</label>
+        <select class="glass-select" name="model">
+          ${modelOpts
+            .map(([val, label]) => `<option value="${val}" ${c.model === val ? 'selected' : ''}>${label}</option>`)
+            .join('')}
+          ${
+            c.model && !modelOpts.some(([v]) => v === c.model)
+              ? `<option value="${escapeHtml(c.model)}" selected>${escapeHtml(c.model)}</option>`
+              : ''
+          }
+        </select>
+      </div>
+      <div class="form-field">
         <label>Status</label>
         <select class="glass-select" name="status">
-          <option value="plan" ${c.status === 'plan' ? 'selected' : ''}>Plan</option>
           <option value="active" ${c.status === 'active' ? 'selected' : ''}>Active</option>
+          <option value="plan" ${c.status === 'plan' ? 'selected' : ''}>Plan</option>
           <option value="executed" ${c.status === 'executed' ? 'selected' : ''}>Executed</option>
           <option value="draft" ${c.status === 'draft' ? 'selected' : ''}>Draft</option>
         </select>
       </div>
-      <div class="form-field full">
+      <div class="form-field">
         <label>Tags (comma separated)</label>
-        <input type="text" class="glass-input" name="tags" value="${escapeHtml((c.tags || []).join(', '))}" placeholder="plan, antigravity, frontend" />
+        <input type="text" class="glass-input" name="tags" value="${escapeHtml((c.tags || []).join(', '))}" placeholder="plan, ui, backend" />
       </div>
       <div class="form-field full">
         <label>Short Summary</label>
         <input type="text" class="glass-input" name="summary" value="${escapeHtml(c.summary || '')}" placeholder="1-line summary shown in list" />
       </div>
-      <div class="form-field full">
-        <label>Markdown Content</label>
-        <textarea class="glass-textarea mono" name="body" required placeholder="# Goal&#10;&#10;- [ ] Step 1&#10;- [ ] Step 2">${escapeHtml(loadedBody)}</textarea>
-      </div>
+      ${
+        !isEdit || c.repoSource !== 'ai-repo'
+          ? `
+        <div class="form-field full">
+          <label>${isEdit ? 'Markdown Content' : 'Initial Prompt / Opening Notes'}</label>
+          <textarea class="glass-textarea mono" name="body" ${isEdit ? 'required' : ''} placeholder="# Goal&#10;&#10;Describe what we want to build or plan...">${escapeHtml(loadedBody)}</textarea>
+        </div>`
+          : ''
+      }
       <div class="modal-footer full" style="grid-column:1/-1;">
         ${isEdit ? '<button type="button" class="btn btn-danger btn-sm" id="deleteChatModalBtn" style="margin-right:auto;">Delete</button>' : ''}
         <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
-        <button type="submit" class="btn btn-primary btn-sm">Save Markdown</button>
+        <button type="submit" class="btn btn-primary btn-sm">${isEdit ? 'Save Changes' : 'Create Conversation'}</button>
       </div>
     </form>
   `);
@@ -5636,23 +6645,28 @@ function openChatEditorModal(existing) {
     e.preventDefault();
     const fd = new FormData(e.target);
     const title = String(fd.get('title') || '').trim();
+    const bodyText = String(fd.get('body') || '').trim();
+    const projVal = String(fd.get('project') || '_general');
     const path = isEdit ? existing.path : `data/chats/${todayKey()}-${slugify(title)}.md`;
     const entry = {
+      ...c,
       id: c.id,
       title,
-      project: String(fd.get('project') || 'general'),
-      status: String(fd.get('status') || 'plan'),
+      project: projVal,
+      model: String(fd.get('model') || state.settings.defaultAiModel || 'google/gemini-2.5-flash'),
+      status: String(fd.get('status') || 'active'),
       tags: String(fd.get('tags') || '')
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean),
-      updated: todayKey(),
-      summary: String(fd.get('summary') || '').trim() || String(fd.get('body') || '').slice(0, 120).replace(/\s+/g, ' '),
+      updated: new Date().toISOString(),
+      summary: String(fd.get('summary') || '').trim() || bodyText.slice(0, 120).replace(/\s+/g, ' '),
       path,
     };
     closeModal();
     state.selectedChatId = entry.id;
-    await saveChatFile(entry, String(fd.get('body') || ''), !isEdit);
+    state.aiRepo.activeDetailTab = 'transcript';
+    await saveChatFile(entry, bodyText, !isEdit);
     renderAll();
   });
 }
@@ -5963,9 +6977,10 @@ function openSettingsModal(initialTab = 'github') {
         <button class="icon-btn" data-close-modal>✕</button>
       </div>
       <div class="pill-tabs">
-        <button class="pill-tab ${activeTab === 'github' ? 'active' : ''}" data-s-tab="github">GitHub Sync</button>
-        <button class="pill-tab ${activeTab === 'tapdeck' ? 'active' : ''}" data-s-tab="tapdeck">TapDeck Bridge (Supabase)</button>
-        <button class="pill-tab ${activeTab === 'automation' ? 'active' : ''}" data-s-tab="automation">Automation &amp; Runner</button>
+        <button type="button" class="pill-tab ${activeTab === 'github' ? 'active' : ''}" data-s-tab="github">GitHub Sync</button>
+        <button type="button" class="pill-tab ${activeTab === 'ai' ? 'active' : ''}" data-s-tab="ai">AI Conversations</button>
+        <button type="button" class="pill-tab ${activeTab === 'tapdeck' ? 'active' : ''}" data-s-tab="tapdeck">TapDeck Bridge</button>
+        <button type="button" class="pill-tab ${activeTab === 'automation' ? 'active' : ''}" data-s-tab="automation">Automation</button>
       </div>
 
       ${
@@ -5990,8 +7005,8 @@ function openSettingsModal(initialTab = 'github') {
           </div>
           <div class="form-field full">
             <label>Fine-Grained GitHub PAT (stored ONLY on this device)</label>
-            <input type="password" class="glass-input" name="token" value="${escapeHtml(s.token || '')}" placeholder="github_pat_... (Contents: Read & Write on project_dashboard)" />
-            <p class="form-hint">Enables private repo listing + direct commits from desktop and phone with zero backend server.</p>
+            <input type="password" class="glass-input" name="token" value="${escapeHtml(s.token || '')}" placeholder="github_pat_... (All repositories · Contents, PRs, Actions, Administration)" />
+            <p class="form-hint">Enables private repos (including <code>ai-conversations-UI</code>), creating new GitHub projects, and 1-tap commits directly from your phone.</p>
           </div>
           <div class="form-field full">
             <label>Token Storage Scope</label>
@@ -6003,6 +7018,47 @@ function openSettingsModal(initialTab = 'github') {
           <div class="modal-footer full" style="grid-column:1/-1;">
             <button type="button" class="btn btn-sm" id="testGhBtn" style="margin-right:auto;">Test Connection</button>
             <button type="button" class="btn btn-ghost btn-sm" id="clearDraftsBtn">Clear Local Drafts</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save &amp; Sync</button>
+          </div>
+        </form>
+      `
+          : activeTab === 'ai'
+          ? `
+        <form id="settingsAiForm" class="form-grid">
+          <div class="form-field">
+            <label>AI Conversations Repo Owner</label>
+            <input type="text" class="glass-input" name="aiRepoOwner" value="${escapeHtml(s.aiRepoOwner || s.owner || 'ravvel12233')}" />
+          </div>
+          <div class="form-field">
+            <label>AI Conversations Repo Name</label>
+            <input type="text" class="glass-input" name="aiRepoName" value="${escapeHtml(s.aiRepoName || 'ai-conversations-UI')}" />
+          </div>
+          <div class="form-field">
+            <label>Branch</label>
+            <input type="text" class="glass-input" name="aiRepoBranch" value="${escapeHtml(s.aiRepoBranch || 'main')}" />
+          </div>
+          <div class="form-field">
+            <label>Default Model (OpenRouter)</label>
+            <select class="glass-select" name="defaultAiModel">
+              <option value="google/gemini-2.5-flash" ${s.defaultAiModel === 'google/gemini-2.5-flash' ? 'selected' : ''}>Gemini 2.5 Flash</option>
+              <option value="google/gemini-2.5-pro" ${s.defaultAiModel === 'google/gemini-2.5-pro' ? 'selected' : ''}>Gemini 2.5 Pro</option>
+              <option value="anthropic/claude-sonnet-4" ${s.defaultAiModel === 'anthropic/claude-sonnet-4' ? 'selected' : ''}>Claude Sonnet 4</option>
+              <option value="openai/gpt-4.1" ${s.defaultAiModel === 'openai/gpt-4.1' ? 'selected' : ''}>GPT-4.1</option>
+            </select>
+          </div>
+          <div class="form-field full">
+            <label>OpenRouter API Key (Gemini + Claude + GPT from one key · device-only)</label>
+            <input type="password" class="glass-input" name="openRouterKey" value="${escapeHtml(s.openRouterKey || '')}" placeholder="sk-or-v1-... (ready for Phase 3 live web chat)" />
+            <p class="form-hint">Saved strictly on this device alongside your GitHub PAT — never committed to GitHub.</p>
+          </div>
+          <div class="form-field full">
+            <label>Protected Read-Only Repositories (comma separated)</label>
+            <input type="text" class="glass-input" name="protectedRepos" value="${escapeHtml(s.protectedRepos || 'tapdeck, tapdeck-mobile')}" placeholder="tapdeck, tapdeck-mobile" />
+            <p class="form-hint">Hard write-lock in dashboard code: AI conversations cannot edit or commit to these repos.</p>
+          </div>
+          <div class="modal-footer full" style="grid-column:1/-1;">
+            <button type="button" class="btn btn-sm" id="testAiRepoBtn" style="margin-right:auto;">Test AI Repo</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
             <button type="submit" class="btn btn-primary btn-sm">Save &amp; Sync</button>
           </div>
         </form>
@@ -6083,6 +7139,7 @@ function openSettingsModal(initialTab = 'github') {
     `;
 
     bindModalCloseButtons(card);
+    upgradeCustomSelects(card);
     card.querySelectorAll('[data-s-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         activeTab = btn.dataset.sTab;
@@ -6117,8 +7174,53 @@ function openSettingsModal(initialTab = 'github') {
       toast(res.message, res.ok ? 'ok' : 'err');
     });
 
+    card.querySelector('#settingsAiForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      saveSettings({
+        aiRepoOwner: String(fd.get('aiRepoOwner') || '').trim() || state.settings.owner || 'ravvel12233',
+        aiRepoName: String(fd.get('aiRepoName') || '').trim() || 'ai-conversations-UI',
+        aiRepoBranch: String(fd.get('aiRepoBranch') || 'main').trim(),
+        defaultAiModel: String(fd.get('defaultAiModel') || 'google/gemini-2.5-flash').trim(),
+        openRouterKey: String(fd.get('openRouterKey') || '').trim(),
+        protectedRepos: String(fd.get('protectedRepos') || 'tapdeck, tapdeck-mobile').trim(),
+      });
+      state.aiRepo.loadedTranscripts = {};
+      state.aiRepo.loadedFiles = {};
+      closeModal();
+      toast('Saved AI Conversations settings — syncing...');
+      await loadAiConversationsRepo();
+      if (state.selectedChatId) await ensureChatLoaded(state.selectedChatId);
+      renderAll();
+    });
+
+    card.querySelector('#testAiRepoBtn')?.addEventListener('click', async () => {
+      const form = card.querySelector('#settingsAiForm');
+      const fd = new FormData(form);
+      const ownerVal = String(fd.get('aiRepoOwner') || '').trim();
+      const repoVal = String(fd.get('aiRepoName') || '').trim();
+      const branchVal = String(fd.get('aiRepoBranch') || 'main').trim();
+      try {
+        const res = await readExternalRepoFile({
+          owner: ownerVal,
+          repo: repoVal,
+          branch: branchVal,
+          path: 'index.json',
+          token: state.settings.token || '',
+        });
+        const doc = JSON.parse(res.content);
+        const count = (doc.conversations || []).length;
+        toast(`Connected to ${ownerVal}/${repoVal} (${count} conversation${count === 1 ? '' : 's'})`, 'ok');
+      } catch (err) {
+        toast(`AI Repo check failed: ${err.message}`, 'err');
+      }
+    });
+
     card.querySelector('#clearDraftsBtn')?.addEventListener('click', async () => {
       localStorage.removeItem(STORAGE.LOCAL_DATA);
+      state.aiRepo.conversations = [];
+      state.aiRepo.projects = [];
+      state.aiRepo.loadedTranscripts = {};
       toast('Cleared local draft overrides');
       closeModal();
       await loadAllData(false);
@@ -6221,10 +7323,10 @@ function openCommandPalette() {
     { label: 'Go to Home', kind: 'Nav', run: () => setView('home') },
     { label: 'Go to Projects', kind: 'Nav', run: () => setView('projects') },
     { label: 'Go to Tasks', kind: 'Nav', run: () => setView('tasks') },
-    { label: 'Go to Code Conversations', kind: 'Nav', run: () => setView('chats') },
+    { label: 'Go to AI Conversations', kind: 'Nav', run: () => setView('chats') },
     { label: 'New Task / Idea', kind: 'Action', run: () => openTaskModal(null) },
     { label: 'Watch Recent Git Push Deployments', kind: 'Deploy', run: () => { boostDeployWatch(120000, 100); toast('Watching GitHub deployments for 2 min'); } },
-    { label: 'New Code Conversation / Plan', kind: 'Action', run: () => openChatEditorModal(null) },
+    { label: 'New AI Conversation / Plan', kind: 'Action', run: () => openChatEditorModal(null) },
     { label: 'Pull Notes from TapDeck Space', kind: 'TapDeck', run: () => openTapDeckPullModal() },
     { label: 'Bulk Import Work Backlog', kind: 'Action', run: () => openBulkImportModal() },
     { label: 'Open GitHub & TapDeck Settings', kind: 'Settings', run: () => openSettingsModal() },

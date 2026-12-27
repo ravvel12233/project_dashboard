@@ -1,7 +1,7 @@
 {
   "name": "Project Dashboard — Work Hub",
   "short_name": "Work Hub",
-  "description": "100% GitHub-powered work hub for projects, work tasks & ideas, and AI code conversations.",
+  "description": "100% GitHub-powered work hub for projects, work tasks & ideas, and AI conversations.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

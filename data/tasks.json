@@ -5,8 +5,8 @@
     {
       "id": "rem_20261226_06",
       "kind": "task",
-      "title": "Review Code Conversations & connect AI Conversations repo",
-      "notes": "Review the Code Conversations tab and wire it to pull directly from the AI Conversations GitHub repository.",
+      "title": "Review AI Conversations & connect ai-conversations-UI repo",
+      "notes": "Review the AI Conversations tab and wire it to pull directly from the ai-conversations-UI GitHub repository.",
       "projectId": "project_dashboard",
       "tags": [
         "code-chats",

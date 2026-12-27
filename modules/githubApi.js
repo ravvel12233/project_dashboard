@@ -620,3 +620,299 @@ export async function fetchRepoDeployStatus({ owner, repo, token = '' }) {
     rateLimited: false,
   };
 }
+
+// ============================================================================
+// AI Conversations Repo & Atomic Multi-File Git Operations (Phase 1+)
+// ============================================================================
+
+function encodeRepoPath(filePath) {
+  return String(filePath || '')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join('/');
+}
+
+/**
+ * Reads a UTF-8 text file directly from any GitHub repository (supports private repos with PAT).
+ */
+export async function readExternalRepoFile({ owner, repo, branch = 'main', path, token = '' }) {
+  if (!owner || !repo || !path) throw new Error('owner, repo, and path are required.');
+  const encoded = encodeRepoPath(path);
+  const url = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encoded}?ref=${encodeURIComponent(branch)}`;
+  const res = await fetch(url, { headers: buildHeaders(token), cache: 'no-store' });
+
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    const err = new Error(errData.message || `GitHub read failed for ${path} (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+
+  const data = await res.json();
+  // Files > 1MB return empty content with a git blob sha; fall back to Git Blobs API
+  if (!data.content && data.sha) {
+    const blobRes = await fetch(
+      `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(data.sha)}`,
+      { headers: buildHeaders(token), cache: 'no-store' }
+    );
+    if (!blobRes.ok) {
+      const err = new Error(`GitHub blob read failed for ${path} (${blobRes.status})`);
+      err.status = blobRes.status;
+      throw err;
+    }
+    const blob = await blobRes.json();
+    return {
+      content: base64ToUtf8(blob.content || ''),
+      sha: data.sha,
+      size: data.size || 0,
+      source: 'github-blob',
+    };
+  }
+
+  return {
+    content: base64ToUtf8(data.content || ''),
+    sha: data.sha || null,
+    size: data.size || 0,
+    source: 'github-api',
+  };
+}
+
+/**
+ * Reads a binary file (e.g. PNG/JPG attachment from a private repo) as a data: URL.
+ */
+export async function readExternalRepoDataUrl({ owner, repo, branch = 'main', path, token = '', mimeType = '' }) {
+  const encoded = encodeRepoPath(path);
+  const url = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encoded}?ref=${encodeURIComponent(branch)}`;
+  const res = await fetch(url, { headers: buildHeaders(token), cache: 'no-store' });
+  if (!res.ok) {
+    const err = new Error(`GitHub binary read failed for ${path} (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  let b64 = String(data.content || '').replace(/\n/g, '');
+  if (!b64 && data.sha) {
+    const blobRes = await fetch(
+      `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(data.sha)}`,
+      { headers: buildHeaders(token), cache: 'no-store' }
+    );
+    if (!blobRes.ok) throw new Error(`GitHub binary blob failed (${blobRes.status})`);
+    const blob = await blobRes.json();
+    b64 = String(blob.content || '').replace(/\n/g, '');
+  }
+  const ext = String(path).split('.').pop().toLowerCase();
+  const resolvedMime =
+    mimeType ||
+    {
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+      gif: 'image/gif',
+      svg: 'image/svg+xml',
+      pdf: 'application/pdf',
+    }[ext] ||
+    'application/octet-stream';
+  return `data:${resolvedMime};base64,${b64}`;
+}
+
+/**
+ * Lists files/directories at a path in any GitHub repository.
+ */
+export async function listRepoContents({ owner, repo, branch = 'main', path = '', token = '' }) {
+  const encoded = encodeRepoPath(path);
+  const url = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents${encoded ? `/${encoded}` : ''}?ref=${encodeURIComponent(branch)}`;
+  const res = await fetch(url, { headers: buildHeaders(token), cache: 'no-store' });
+  if (res.status === 404) return [];
+  if (!res.ok) {
+    const err = new Error(`GitHub list failed for ${path || '/'} (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  return Array.isArray(data) ? data : [];
+}
+
+/**
+ * Lists all blob file paths recursively under an optional prefix in a repo branch.
+ */
+export async function listRepoTreeRecursive({ owner, repo, branch = 'main', prefix = '', token = '' }) {
+  const url = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
+  const res = await fetch(url, { headers: buildHeaders(token), cache: 'no-store' });
+  if (!res.ok) {
+    const err = new Error(`GitHub tree read failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  const cleanPrefix = String(prefix || '').replace(/^\/+|\/+$/g, '');
+  const tree = Array.isArray(data.tree) ? data.tree : [];
+  return tree
+    .filter((item) => item.type === 'blob')
+    .filter((item) => !cleanPrefix || item.path === cleanPrefix || item.path.startsWith(`${cleanPrefix}/`))
+    .map((item) => ({ path: item.path, sha: item.sha, size: item.size || 0 }));
+}
+
+/**
+ * Writes a binary file (already base64 encoded) directly to GitHub via Contents API.
+ */
+export async function writeBinaryRepoFile({ owner, repo, branch = 'main', path, base64Content, message, token, sha = null }) {
+  if (!token) throw new Error('GitHub PAT required to upload files.');
+  const cleanPath = String(path).replace(/^\/+/, '');
+  const resolvedSha = sha || (await getFileSha({ owner, repo, branch, path: cleanPath, token }));
+  const url = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeRepoPath(cleanPath)}`;
+  const body = {
+    message: message || `Upload ${cleanPath} via Project Dashboard`,
+    content: String(base64Content || '').replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, ''),
+    branch,
+  };
+  if (resolvedSha) body.sha = resolvedSha;
+
+  const res = await fetch(url, {
+    method: 'PUT',
+    headers: { ...buildHeaders(token), 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || `GitHub binary upload failed (${res.status})`);
+  }
+  const data = await res.json();
+  return { ok: true, sha: data.content?.sha || null, commitUrl: data.commit?.html_url || '' };
+}
+
+/**
+ * Commits multiple file additions/updates and/or deletions in ONE atomic Git commit
+ * using GitHub's Git Data API (Refs -> Commit -> Blobs -> Tree -> Commit -> Update Ref).
+ * Each entry in `files`: { path: string, content: string, encoding?: 'utf-8' | 'base64' }
+ */
+export async function commitMultipleFiles({
+  owner,
+  repo,
+  branch = 'main',
+  files = [],
+  deletePaths = [],
+  message = 'Update via Project Dashboard',
+  token,
+}) {
+  if (!token) throw new Error('GitHub PAT required to commit changes.');
+  if (!owner || !repo) throw new Error('Owner and repo are required.');
+
+  const baseUrl = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const headers = { ...buildHeaders(token), 'Content-Type': 'application/json' };
+
+  // 1. Get current branch HEAD commit SHA
+  const refRes = await fetch(`${baseUrl}/git/ref/heads/${encodeURIComponent(branch)}`, {
+    headers: buildHeaders(token),
+    cache: 'no-store',
+  });
+  if (!refRes.ok) {
+    const err = await refRes.json().catch(() => ({}));
+    throw new Error(err.message || `Could not read branch ${branch} (${refRes.status})`);
+  }
+  const refData = await refRes.json();
+  const baseCommitSha = refData.object?.sha;
+  if (!baseCommitSha) throw new Error('Missing base commit SHA.');
+
+  // 2. Get base commit tree SHA
+  const commitRes = await fetch(`${baseUrl}/git/commits/${encodeURIComponent(baseCommitSha)}`, {
+    headers: buildHeaders(token),
+    cache: 'no-store',
+  });
+  if (!commitRes.ok) throw new Error(`Could not read base commit (${commitRes.status})`);
+  const commitData = await commitRes.json();
+  const baseTreeSha = commitData.tree?.sha;
+
+  // 3. Create blobs for all added/modified files
+  const treeEntries = [];
+  for (const f of files) {
+    const cleanPath = String(f.path || '').replace(/^\/+/, '');
+    if (!cleanPath) continue;
+    const isBase64 = f.encoding === 'base64';
+    const blobRes = await fetch(`${baseUrl}/git/blobs`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        content: isBase64
+          ? String(f.content || '').replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '')
+          : String(f.content ?? ''),
+        encoding: isBase64 ? 'base64' : 'utf-8',
+      }),
+    });
+    if (!blobRes.ok) {
+      const err = await blobRes.json().catch(() => ({}));
+      throw new Error(err.message || `Blob creation failed for ${cleanPath} (${blobRes.status})`);
+    }
+    const blob = await blobRes.json();
+    treeEntries.push({
+      path: cleanPath,
+      mode: '100644',
+      type: 'blob',
+      sha: blob.sha,
+    });
+  }
+
+  // 4. Add deletion entries (sha: null removes file from tree)
+  for (const delPath of deletePaths) {
+    const cleanDel = String(delPath || '').replace(/^\/+/, '');
+    if (!cleanDel) continue;
+    treeEntries.push({
+      path: cleanDel,
+      mode: '100644',
+      type: 'blob',
+      sha: null,
+    });
+  }
+
+  if (!treeEntries.length) return { ok: true, commitSha: baseCommitSha, unchanged: true };
+
+  // 5. Create new tree
+  const treeRes = await fetch(`${baseUrl}/git/trees`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      base_tree: baseTreeSha,
+      tree: treeEntries,
+    }),
+  });
+  if (!treeRes.ok) {
+    const err = await treeRes.json().catch(() => ({}));
+    throw new Error(err.message || `Git tree creation failed (${treeRes.status})`);
+  }
+  const newTree = await treeRes.json();
+
+  // 6. Create new commit
+  const newCommitRes = await fetch(`${baseUrl}/git/commits`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      message,
+      tree: newTree.sha,
+      parents: [baseCommitSha],
+    }),
+  });
+  if (!newCommitRes.ok) {
+    const err = await newCommitRes.json().catch(() => ({}));
+    throw new Error(err.message || `Git commit creation failed (${newCommitRes.status})`);
+  }
+  const newCommit = await newCommitRes.json();
+
+  // 7. Update branch ref to point to new commit
+  const updateRefRes = await fetch(`${baseUrl}/git/refs/heads/${encodeURIComponent(branch)}`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({ sha: newCommit.sha, force: false }),
+  });
+  if (!updateRefRes.ok) {
+    const err = await updateRefRes.json().catch(() => ({}));
+    throw new Error(err.message || `Branch update failed (${updateRefRes.status})`);
+  }
+
+  return {
+    ok: true,
+    commitSha: newCommit.sha,
+    commitUrl: newCommit.html_url || `https://github.com/${owner}/${repo}/commit/${newCommit.sha}`,
+  };
+}

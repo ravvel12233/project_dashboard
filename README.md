@@ -3,7 +3,7 @@
 100% GitHub-powered, zero-dependency personal work dashboard (Circle Home layout × Homepage dark frosted-glass aesthetic) built for **Desktop + Mobile PWA**.
 
 - **TapDeck = Personal Life OS** (code strictly untouched)
-- **Project Dashboard = Work-Only Hub** (all GitHub projects including TapDeck, work tasks & reminders, work ideas, and AI/code conversations)
+- **Project Dashboard = Work-Only Hub** (all GitHub projects including TapDeck, work tasks, work ideas, and AI conversations)
 
 ---
 

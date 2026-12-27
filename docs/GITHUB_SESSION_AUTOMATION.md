@@ -45,7 +45,7 @@ Even if you forget to run `end-gh-session.ps1`, GitHub automatically invalidates
 
 - **Automatic Indexing on GitHub:** Any `.md` file pushed or uploaded into `data/chats/` triggers `.github/workflows/sync-chats-index.yml`, which parses YAML frontmatter and updates `data/chats/index.json` automatically.
 - **Local Batch Sync:** Run `.\scripts\sync-ai-chats.ps1 -SourceDir "C:\path\to\exported-chats" -DefaultProject "project_dashboard"` to wrap raw Markdown chats in YAML frontmatter and rebuild `data/chats/index.json`.
-- **Plan Execution from Project Dashboard:** Inside **Code Conversations**, every conversation has 3 execution actions:
+- **Plan Execution from Project Dashboard:** Inside **AI Conversations**, every conversation has 3 execution actions:
   1. **Copy Antigravity Prompt** — bundles repo context, linked open tasks, and plan steps into a ready-to-paste prompt.
   2. **Run GitHub Workflow** — dispatches `sync-chats-index.yml` (or any custom workflow configured in Settings → Automation) via GitHub REST `workflow_dispatch`.
   3. **Send to Local Runner** — POSTs `{ chat, prompt }` JSON to your optional local webhook (e.g., a small Antigravity Python SDK listener at `http://127.0.0.1:4100/execute`).
