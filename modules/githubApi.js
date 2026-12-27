@@ -1112,3 +1112,76 @@ export async function fetchBranchVerifyRun({ owner, repo, branch, workflowFile =
     updatedAt: run.updated_at || run.created_at || '',
   };
 }
+
+/**
+ * Fetches the newest workflow run on `branch` created at or after `sinceMs` (for CI dispatch polling).
+ */
+export async function fetchLatestWorkflowRunSince({ owner, repo, workflowFile, branch, sinceMs = 0, token = '' }) {
+  if (!owner || !repo || !workflowFile || !branch) return null;
+  const baseUrl = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const url = `${baseUrl}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?branch=${encodeURIComponent(branch)}&per_page=5`;
+  const res = await fetch(url, { headers: buildHeaders(token), cache: 'no-store' }).catch(() => null);
+  if (!res || !res.ok) return null;
+  const data = await res.json().catch(() => ({}));
+  const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  const match =
+    runs.find((r) => {
+      const ts = Date.parse(r.created_at || r.run_started_at || '') || 0;
+      return ts >= sinceMs - 15000;
+    }) || null;
+  if (!match) return null;
+
+  const status = String(match.status || '').toLowerCase();
+  const conclusion = String(match.conclusion || '').toLowerCase();
+  const isRunning = ACTIVE_RUN_STATES.has(status);
+  const norm = isRunning
+    ? 'running'
+    : conclusion === 'success'
+    ? 'passed'
+    : FAIL_STATES.has(conclusion)
+    ? 'failed'
+    : 'idle';
+
+  return {
+    id: match.id,
+    status: norm,
+    rawStatus: status,
+    conclusion,
+    htmlUrl: match.html_url || '',
+    headSha: String(match.head_sha || '').slice(0, 7),
+    createdAt: match.created_at || '',
+    updatedAt: match.updated_at || '',
+  };
+}
+
+/**
+ * Compares `base...head` on GitHub and returns changed files with unified diff patches & line counts.
+ */
+export async function compareBranches({ owner, repo, base = 'main', head, token = '' }) {
+  if (!owner || !repo || !head) throw new Error('owner, repo, and head branch are required.');
+  const baseUrl = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const url = `${baseUrl}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
+  const res = await fetch(url, { headers: buildHeaders(token), cache: 'no-store' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || `Branch compare failed (${res.status})`);
+  }
+  const data = await res.json();
+  const files = (Array.isArray(data.files) ? data.files : []).map((f) => ({
+    filename: f.filename || '',
+    status: f.status || 'modified',
+    additions: Number(f.additions) || 0,
+    deletions: Number(f.deletions) || 0,
+    changes: Number(f.changes) || 0,
+    patch: String(f.patch || ''),
+    blobUrl: f.blob_url || '',
+  }));
+  return {
+    status: data.status || 'ahead',
+    aheadBy: Number(data.ahead_by) || 0,
+    behindBy: Number(data.behind_by) || 0,
+    totalCommits: Number(data.total_commits) || 0,
+    htmlUrl: data.html_url || '',
+    files,
+  };
+}

@@ -1,5 +1,6 @@
 import {
   commitMultipleFiles,
+  compareBranches,
   createGitHubRepo,
   deleteRepoFile,
   dispatchGitHubWorkflow,
@@ -16,7 +17,15 @@ import {
   writeRepoFile,
 } from './modules/githubApi.js';
 import { executeAiTool, getAiToolDefinitions } from './modules/aiTools.js';
-import { OPENROUTER_MODELS, runOpenRouterAgentTurn } from './modules/openRouterClient.js';
+import {
+  OPENROUTER_MODELS,
+  compactConversationHistory,
+  formatTokenCompact,
+  formatUsdCompact,
+  getModelMeta,
+  packConversationContext,
+  runOpenRouterAgentTurn,
+} from './modules/openRouterClient.js';
 import {
   buildFrontmatter,
   escapeHtml,
@@ -153,6 +162,7 @@ const state = {
       text: '',
       model: '',
       mode: 'agent', // 'agent' | 'plan'
+      webSearch: false,
       activeSkills: [],
       mentions: [], // [{ kind, label, path, id }]
       pendingImages: [], // [{ name, dataUrl, base64, mimeType }]
@@ -161,6 +171,8 @@ const state = {
       streamThinking: '',
       streamToolCalls: [],
       streamStatus: '',
+      streamPromptTokens: 0,
+      streamCostUsd: 0,
       abortController: null,
       popup: null, // { type: 'slash'|'mention', query: '' }
     },
@@ -1860,15 +1872,41 @@ async function ensureChatLoaded(chatId) {
     let turns = [];
     let markdown = '';
     try {
-      if (entry.transcriptPath) {
-        const trRes = await readExternalRepoFile({
-          owner: cfg.owner,
-          repo: cfg.repo,
-          branch: cfg.branch,
-          path: entry.transcriptPath,
-          token: cfg.token,
-        });
+      const [trRes, metaRes] = await Promise.all([
+        entry.transcriptPath
+          ? readExternalRepoFile({
+              owner: cfg.owner,
+              repo: cfg.repo,
+              branch: cfg.branch,
+              path: entry.transcriptPath,
+              token: cfg.token,
+            }).catch(() => null)
+          : Promise.resolve(null),
+        entry.metaPath
+          ? readExternalRepoFile({
+              owner: cfg.owner,
+              repo: cfg.repo,
+              branch: cfg.branch,
+              path: entry.metaPath,
+              token: cfg.token,
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (trRes?.content) {
         turns = parseTranscriptJsonl(trRes.content);
+      }
+      if (metaRes?.content) {
+        try {
+          const parsedMeta = JSON.parse(metaRes.content);
+          if (parsedMeta.compactedSummary) entry.compactedSummary = parsedMeta.compactedSummary;
+          if (parsedMeta.compactedUpToTurnId) entry.compactedUpToTurnId = parsedMeta.compactedUpToTurnId;
+          if (Number.isFinite(Number(parsedMeta.totalCostUsd))) entry.totalCostUsd = Number(parsedMeta.totalCostUsd);
+          if (Number.isFinite(Number(parsedMeta.lastPromptTokens))) entry.lastPromptTokens = Number(parsedMeta.lastPromptTokens);
+          if (parsedMeta.branch && !entry.branch) entry.branch = parsedMeta.branch;
+          if (parsedMeta.prUrl && !entry.prUrl) entry.prUrl = parsedMeta.prUrl;
+        } catch {
+          // ignore malformed meta
+        }
       }
       if (!turns.length && entry.markdownPath) {
         const mdRes = await readExternalRepoFile({
@@ -5076,9 +5114,10 @@ async function createQuickTask({ title, kind = 'task', projectId = '', priority 
 // ============================================================================
 const AI_SLASH_COMMANDS = [
   { cmd: '/plan', desc: 'Switch to Plan Only mode & draft an implementation plan artifact', mode: 'plan', prefix: '/plan ' },
-  { cmd: '/review', desc: 'Audit files in this project for bugs, edge cases, and polish', mode: 'plan', prefix: 'Review the bound repository files and summarize any bugs or improvements: ' },
-  { cmd: '/fix', desc: 'Investigate an issue and commit a verified fix to a preview branch', mode: 'agent', prefix: 'Investigate and fix this issue on a preview branch: ' },
-  { cmd: '/compact', desc: 'Summarize this conversation into a clean milestone artifact', mode: 'plan', prefix: 'Summarize our progress, key decisions, and open next steps into a compact artifact named milestone_summary.md.' },
+  { cmd: '/review', desc: 'Audit files in this project for bugs, edge cases, and polish', mode: 'plan', prefix: 'Search and review the bound repository files and summarize any bugs or improvements: ' },
+  { cmd: '/fix', desc: 'Search, surgically patch, and CI-verify a fix on a preview branch', mode: 'agent', prefix: 'Investigate, surgically patch, and verify this issue on a preview branch: ' },
+  { cmd: '/verify', desc: 'Run syntax + Desktop/Mobile Playwright CI check on active preview branch', mode: 'agent', prefix: 'Run run_ci_check (syntax and verify-ui) on the active preview branch and report the results.' },
+  { cmd: '/compact', desc: 'Compress older chat history to save context window & token cost', mode: 'agent', action: 'compact', prefix: '/compact' },
   { cmd: '/new-project', desc: 'Propose creating a new GitHub repository & project folder', mode: 'agent', prefix: 'Propose a new GitHub repository for: ' },
 ];
 
@@ -5179,13 +5218,22 @@ async function loadRepoFilesForMentions(conv) {
   }
 }
 
-async function buildAiSystemPrompt({ conv, projectMeta, activeSkills = [], mentions = [], planOnly = false }) {
+async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [], mentions = [], planOnly = false }) {
   const { owner, repo, branch } = getBoundRepoOwnerAndName(conv);
   const protectedLock = isRepoProtected(conv.project) || isRepoProtected(conv.repo);
+  const loadedRules = [];
+  const loadedSkills = [];
+  const loadedMaterials = [];
+  const loadedMentions = [];
+
   const sections = [
     `You are an AI engineering assistant inside Project Dashboard — AI Conversations (Antigravity-style workspace).`,
-    `Bound project: "${conv.project || '_general'}"${owner && repo ? ` (GitHub repo: ${owner}/${repo}, base branch: ${branch})` : ' (no code repository bound)'}.`,
-    `Active mode: ${planOnly ? 'PLAN ONLY (read-only; do NOT attempt code edits — write plans as Markdown artifacts via write_artifact)' : 'AGENT (can read repo files, write artifacts, create tasks, and propose atomic code edits onto a safe preview branch ai/<slug> — never main directly)'}.`,
+    `Bound project: "${conv.project || '_general'}"${owner && repo ? ` (GitHub repo: ${owner}/${repo}, base branch: ${branch}${conv.branch ? `, active preview branch: ${conv.branch}` : ''})` : ' (no code repository bound)'}.`,
+    `Active mode: ${
+      planOnly
+        ? 'PLAN ONLY (read-only; do NOT attempt code edits — write plans as Markdown artifacts via write_artifact)'
+        : 'AGENT (use search_project_code + line-range read_project_file to inspect code, ALWAYS prefer edit_project_file for surgical multi-file patches to existing files in 1 atomic commit onto ai/<slug>, use propose_code_edits only for new/deleted files, and run run_ci_check to verify before finishing)'
+    }.`,
     protectedLock
       ? `CRITICAL PROTECTION LOCK: "${conv.project}" is marked PROTECTED READ-ONLY. Never attempt code modifications on it.`
       : '',
@@ -5198,6 +5246,7 @@ async function buildAiSystemPrompt({ conv, projectMeta, activeSkills = [], menti
     const txt = await loadAiRepoTextFile(r.path);
     if (txt && !txt.startsWith('_Unable')) {
       sections.push(`\n## Global Rule: ${r.name}\n${txt.slice(0, 3500)}`);
+      loadedRules.push({ name: r.name, chars: Math.min(txt.length, 3500) });
     }
   }
 
@@ -5209,6 +5258,7 @@ async function buildAiSystemPrompt({ conv, projectMeta, activeSkills = [], menti
     const txt = await loadAiRepoTextFile(sk.path);
     if (txt && !txt.startsWith('_Unable')) {
       sections.push(`\n## Active Skill: ${sk.name}\n${txt.slice(0, 4500)}`);
+      loadedSkills.push({ name: sk.name, chars: Math.min(txt.length, 4500) });
     }
   }
 
@@ -5218,6 +5268,7 @@ async function buildAiSystemPrompt({ conv, projectMeta, activeSkills = [], menti
     const txt = await loadAiRepoTextFile(m.path);
     if (txt && !txt.startsWith('_Unable')) {
       sections.push(`\n## Project Material (${m.name})\n${txt.slice(0, 4500)}`);
+      loadedMaterials.push({ name: m.name, chars: Math.min(txt.length, 4500) });
     }
   }
 
@@ -5232,29 +5283,44 @@ async function buildAiSystemPrompt({ conv, projectMeta, activeSkills = [], menti
           path: mn.path,
           token: state.settings.token || '',
         });
-        sections.push(`\n## Mentioned File: @${mn.path}\n\`\`\`\n${res.content.slice(0, 12000)}\n\`\`\``);
+        sections.push(`\n## Mentioned File: @${mn.path}\n\`\`\`\n${res.content.slice(0, 14000)}\n\`\`\``);
+        loadedMentions.push({ label: `@file: ${mn.path}`, chars: Math.min(res.content.length, 14000) });
       } catch {
         sections.push(`\n## Mentioned File: @${mn.path} (could not read)`);
       }
     } else if (mn.kind === 'material' && mn.path) {
       const txt = await loadAiRepoTextFile(mn.path);
       sections.push(`\n## Mentioned Material: @${mn.label}\n${txt.slice(0, 6000)}`);
+      loadedMentions.push({ label: `@material: ${mn.label}`, chars: Math.min(txt.length, 6000) });
     } else if (mn.kind === 'task') {
       const taskObj = (state.tasksDoc.items || []).find((t) => t.id === mn.id);
       if (taskObj) {
-        sections.push(
-          `\n## Mentioned Work Task: ${taskObj.title}\nStatus: ${getTaskStatusLabel(getTaskStatusKey(taskObj))} | Priority: ${taskObj.priority || 'none'} | Due: ${formatDue(taskObj) || 'none'}\nNotes: ${taskObj.notes || '(none)'}`
-        );
+        const line = `\n## Mentioned Work Task: ${taskObj.title}\nStatus: ${getTaskStatusLabel(getTaskStatusKey(taskObj))} | Priority: ${taskObj.priority || 'none'} | Due: ${formatDue(taskObj) || 'none'}\nNotes: ${taskObj.notes || '(none)'}`;
+        sections.push(line);
+        loadedMentions.push({ label: `@task: ${taskObj.title}`, chars: line.length });
       }
     } else if (mn.kind === 'chat') {
       const otherConv = (state.aiRepo.conversations || []).find((c) => c.id === mn.id);
       if (otherConv) {
-        sections.push(`\n## Mentioned Conversation: ${otherConv.title}\nSummary: ${otherConv.summary || otherConv.folderPath}`);
+        const line = `\n## Mentioned Conversation: ${otherConv.title}\nSummary: ${otherConv.summary || otherConv.folderPath}`;
+        sections.push(line);
+        loadedMentions.push({ label: `@chat: ${otherConv.title}`, chars: line.length });
       }
     }
   }
 
-  return sections.join('\n');
+  return {
+    prompt: sections.join('\n'),
+    loadedRules,
+    loadedSkills,
+    loadedMaterials,
+    loadedMentions,
+  };
+}
+
+async function buildAiSystemPrompt(opts) {
+  const res = await buildAiSystemPromptDetailed(opts);
+  return res.prompt;
 }
 
 function getVerifyShotsBranchName(previewBranch) {
@@ -5416,6 +5482,10 @@ async function persistAiConversationState(conv, commitMessage, extraFiles = []) 
     antigravityId: conv.antigravityId || '',
     branch: conv.branch || '',
     prUrl: conv.prUrl || '',
+    compactedSummary: conv.compactedSummary || '',
+    compactedUpToTurnId: conv.compactedUpToTurnId || '',
+    totalCostUsd: Number(conv.totalCostUsd) || 0,
+    lastPromptTokens: Number(conv.lastPromptTokens) || 0,
     turnCount: turns.length,
     summary: conv.summary || '',
     created: conv.created || nowIso,
@@ -5743,12 +5813,273 @@ function updateStreamingBubbleInDom() {
   if (scroller) scroller.scrollTop = scroller.scrollHeight;
 }
 
+async function runConversationCompaction(conv, { silent = false, signal = null } = {}) {
+  if (!conv) return false;
+  const orKey = (state.settings.openRouterKey || '').trim();
+  if (!orKey) {
+    if (!silent) toast('Add your OpenRouter API key in Settings to compact history.', 'err');
+    return false;
+  }
+  await ensureChatLoaded(conv.id);
+  const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [] };
+  const activeModel = state.aiRepo.composer.model || conv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
+  const packed = packConversationContext({
+    model: activeModel,
+    compactedSummary: conv.compactedSummary || '',
+    compactedUpToTurnId: conv.compactedUpToTurnId || '',
+    historyTurns: loaded.turns || [],
+  });
+
+  if (!packed.compactionCandidates.length) {
+    if (!silent) toast('Not enough older turns to compact yet (keeps newest 6 turns intact).', 'ok');
+    return false;
+  }
+
+  if (!silent) toast(`Compacting ${packed.compactionCandidates.length} older turns…`, 'ok');
+  try {
+    const res = await compactConversationHistory({
+      apiKey: orKey,
+      model: activeModel,
+      existingSummary: conv.compactedSummary || '',
+      turnsToCompact: packed.compactionCandidates,
+      signal,
+    });
+    conv.compactedSummary = res.summary;
+    conv.compactedUpToTurnId = res.upToTurnId;
+    conv.updated = new Date().toISOString();
+    await persistAiConversationState(conv, `Compact context (${packed.compactionCandidates.length} turns): ${conv.title}`).catch(() => {});
+    if (!silent) {
+      toast(`Compacted ${packed.compactionCandidates.length} older turns — full history kept safe in GitHub.`, 'ok');
+      renderAll();
+    }
+    return true;
+  } catch (err) {
+    if (!silent) toast(`Compaction failed: ${err.message}`, 'err');
+    return false;
+  }
+}
+
+async function openContextInspectorModal(conv) {
+  if (!conv) return;
+  await ensureChatLoaded(conv.id);
+  const comp = state.aiRepo.composer;
+  const activeModel = comp.model || conv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
+  const modelMeta = getModelMeta(activeModel);
+  const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [] };
+  const grouped = getAiProjectsGrouped();
+  const projectMeta = grouped.all.find(
+    (p) => String(p.id || '').toLowerCase() === String(conv.project || '').toLowerCase()
+  );
+
+  const detailed = await buildAiSystemPromptDetailed({
+    conv,
+    projectMeta,
+    activeSkills: comp.activeSkills || [],
+    mentions: comp.mentions || [],
+    planOnly: comp.mode === 'plan',
+  });
+  const packed = packConversationContext({
+    model: activeModel,
+    systemPrompt: detailed.prompt,
+    compactedSummary: conv.compactedSummary || '',
+    compactedUpToTurnId: conv.compactedUpToTurnId || '',
+    historyTurns: loaded.turns || [],
+    userMessage: comp.text || '',
+    userImages: comp.pendingImages || [],
+  });
+
+  const barColor = packed.fillPct >= 80 ? 'var(--rose)' : packed.fillPct >= 55 ? 'var(--amber)' : 'var(--accent)';
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>Context &amp; Token Inspector</h3>
+      <button type="button" class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <div class="ctx-inspector-body">
+      <div class="ctx-meter-box">
+        <div class="ctx-meter-top">
+          <strong>${escapeHtml(modelMeta.label)}</strong>
+          <span class="mono" style="font-size:12px;color:var(--text-secondary);">
+            ~${formatTokenCompact(packed.estimatedPromptTokens)} / ${formatTokenCompact(packed.budgetTokens)} budget (${packed.fillPct}%)
+          </span>
+        </div>
+        <div class="ctx-progress-track">
+          <div class="ctx-progress-fill" style="width:${packed.fillPct}%;background:${barColor};"></div>
+        </div>
+        <div class="ctx-meter-meta">
+          <span>Model window: ${formatTokenCompact(modelMeta.contextWindow)}</span>
+          <span>Turns packed: ${packed.includedTurnCount} / ${packed.totalTurnCount}</span>
+          <span>Session cost: ${formatUsdCompact(conv.totalCostUsd || 0)}</span>
+        </div>
+      </div>
+
+      <div class="ctx-section-grid">
+        <div class="ctx-chip-block">
+          <div class="ctx-block-label">Global Rules (${detailed.loadedRules.length})</div>
+          <div class="ai-files-grid">
+            ${detailed.loadedRules.map((r) => `<span class="muted-chip">${escapeHtml(r.name)}</span>`).join('') || '<span style="font-size:12px;color:var(--text-muted);">None loaded</span>'}
+          </div>
+        </div>
+        <div class="ctx-chip-block">
+          <div class="ctx-block-label">Active Skills (${detailed.loadedSkills.length})</div>
+          <div class="ai-files-grid">
+            ${detailed.loadedSkills.map((s) => `<span class="muted-chip">⚡ ${escapeHtml(s.name)}</span>`).join('') || '<span style="font-size:12px;color:var(--text-muted);">None toggled</span>'}
+          </div>
+        </div>
+        <div class="ctx-chip-block">
+          <div class="ctx-block-label">Project Materials (${detailed.loadedMaterials.length})</div>
+          <div class="ai-files-grid">
+            ${detailed.loadedMaterials.map((m) => `<span class="muted-chip">📄 ${escapeHtml(m.name)}</span>`).join('') || '<span style="font-size:12px;color:var(--text-muted);">None</span>'}
+          </div>
+        </div>
+        <div class="ctx-chip-block">
+          <div class="ctx-block-label">Attached @Mentions (${detailed.loadedMentions.length})</div>
+          <div class="ai-files-grid">
+            ${detailed.loadedMentions.map((m) => `<span class="muted-chip">${escapeHtml(m.label)}</span>`).join('') || '<span style="font-size:12px;color:var(--text-muted);">None</span>'}
+          </div>
+        </div>
+      </div>
+
+      ${
+        conv.compactedSummary
+          ? `<details class="ai-turn-details">
+              <summary>Compacted Summary Active (${conv.compactedSummary.length} chars)</summary>
+              <div class="ai-turn-details-body">${escapeHtml(conv.compactedSummary)}</div>
+            </details>`
+          : ''
+      }
+
+      <details class="ai-turn-details">
+        <summary>Inspect Compiled System Prompt (${detailed.prompt.length} chars)</summary>
+        <div class="ai-turn-details-body" style="max-height:220px;overflow:auto;">${escapeHtml(packed.systemPromptCompiled)}</div>
+      </details>
+
+      <div class="modal-footer">
+        ${
+          conv.compactedSummary
+            ? '<button type="button" class="btn btn-ghost btn-xs" id="ctxClearCompactBtn" style="margin-right:auto;">Clear Compaction</button>'
+            : ''
+        }
+        <button type="button" class="btn btn-sm" id="ctxCompactNowBtn" ${packed.compactionCandidates.length ? '' : 'disabled'}>Compact Now (${packed.compactionCandidates.length} turns)</button>
+        <button type="button" class="btn btn-primary btn-sm" data-close-modal>Done</button>
+      </div>
+    </div>
+  `);
+
+  card.querySelector('#ctxCompactNowBtn')?.addEventListener('click', async () => {
+    closeModal();
+    await runConversationCompaction(conv, { silent: false });
+  });
+  card.querySelector('#ctxClearCompactBtn')?.addEventListener('click', async () => {
+    conv.compactedSummary = '';
+    conv.compactedUpToTurnId = '';
+    closeModal();
+    await persistAiConversationState(conv, `Clear compaction: ${conv.title}`).catch(() => {});
+    toast('Cleared compacted summary — full recent window restored.', 'ok');
+    renderAll();
+  });
+}
+
+function renderUnifiedPatchHtml(patchText) {
+  if (!patchText) return '<div style="padding:10px;font-size:12px;color:var(--text-muted);">Binary or large diff omitted by GitHub API.</div>';
+  return `<pre class="diff-pre">${patchText
+    .split('\n')
+    .slice(0, 260)
+    .map((line) => {
+      const cls = line.startsWith('@@')
+        ? 'diff-hunk'
+        : line.startsWith('+')
+        ? 'diff-add'
+        : line.startsWith('-')
+        ? 'diff-del'
+        : 'diff-ctx';
+      return `<span class="diff-line ${cls}">${escapeHtml(line)}</span>`;
+    })
+    .join('\n')}</pre>`;
+}
+
+async function openBranchDiffModal(conv) {
+  if (!conv || !conv.branch) return;
+  const { owner, repo, branch: baseBranch } = getBoundRepoOwnerAndName(conv);
+  if (!owner || !repo) return;
+
+  const card = openModal(`
+    <div class="modal-header">
+      <h3>Preview Diff · <code>${escapeHtml(conv.branch)}</code></h3>
+      <button type="button" class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <div id="diffModalContent" class="empty-state" style="padding:24px;">Loading diff against <strong>${escapeHtml(baseBranch)}</strong>…</div>
+  `);
+
+  try {
+    const cmp = await compareBranches({
+      owner,
+      repo,
+      base: baseBranch || 'main',
+      head: conv.branch,
+      token: state.settings.token || '',
+    });
+    const totalAdd = cmp.files.reduce((a, f) => a + f.additions, 0);
+    const totalDel = cmp.files.reduce((a, f) => a + f.deletions, 0);
+    const bodyEl = card.querySelector('#diffModalContent');
+    if (!bodyEl) return;
+
+    bodyEl.outerHTML = `
+      <div class="diff-modal-body">
+        <div class="diff-summary-bar">
+          <span><strong>${cmp.files.length}</strong> file${cmp.files.length === 1 ? '' : 's'} changed · <strong>${cmp.totalCommits}</strong> commit${cmp.totalCommits === 1 ? '' : 's'} ahead of <code>${escapeHtml(baseBranch)}</code></span>
+          <span class="mono"><span style="color:var(--green);">+${totalAdd}</span> <span style="color:var(--rose);">-${totalDel}</span></span>
+        </div>
+        <div class="diff-files-list">
+          ${
+            cmp.files
+              .map(
+                (f, i) => `
+            <details class="diff-file-card" ${i < 3 ? 'open' : ''}>
+              <summary class="diff-file-head">
+                <span class="diff-file-name">${escapeHtml(f.filename)}</span>
+                <span class="diff-file-stats mono">
+                  <span class="badge">${escapeHtml(f.status)}</span>
+                  <span style="color:var(--green);">+${f.additions}</span>
+                  <span style="color:var(--rose);">-${f.deletions}</span>
+                </span>
+              </summary>
+              <div class="diff-patch-wrap">${renderUnifiedPatchHtml(f.patch)}</div>
+            </details>`
+              )
+              .join('') || '<div class="empty-state">No file differences between this branch and base.</div>'
+          }
+        </div>
+        <div class="modal-footer">
+          ${cmp.htmlUrl ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(cmp.htmlUrl)}" target="_blank" rel="noopener" style="margin-right:auto;">GitHub Diff&nbsp;↗</a>` : ''}
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+          <button type="button" class="btn btn-primary btn-sm" id="diffModalMergeBtn">Merge to Main</button>
+        </div>
+      </div>
+    `;
+    card.querySelector('#diffModalMergeBtn')?.addEventListener('click', () => {
+      closeModal();
+      mergeConversationBranchToMain(conv);
+    });
+  } catch (err) {
+    const bodyEl = card.querySelector('#diffModalContent');
+    if (bodyEl) bodyEl.innerHTML = `<p style="color:var(--rose);margin:0;">Could not load diff: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
 async function sendLiveAiConversationMessage(conv, overrideText = null) {
   const comp = state.aiRepo.composer;
   if (comp.streaming) return;
   const text = String(overrideText !== null ? overrideText : comp.text || '').trim();
   const images = [...(comp.pendingImages || [])];
   if (!text && !images.length) return;
+
+  // Handle instant /compact slash command directly without burning an agent turn
+  if (/^\/compact\b/i.test(text) && !images.length) {
+    comp.text = '';
+    comp.popup = null;
+    await runConversationCompaction(conv, { silent: false });
+    return;
+  }
 
   await ensureChatLoaded(conv.id);
   const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [], markdown: '', meta: conv };
@@ -5785,6 +6116,7 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
   const selectedModel = comp.model || conv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
   conv.model = selectedModel;
   const planOnly = comp.mode === 'plan';
+  const useWebSearch = Boolean(comp.webSearch);
   const mentionsSnapshot = [...(comp.mentions || [])];
   const skillsSnapshot = [...(comp.activeSkills || [])];
 
@@ -5813,13 +6145,15 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
     return;
   }
 
-  // Live OpenRouter Streaming Agent Turn!
+  // Live OpenRouter Streaming Agent Turn (up to 25 rounds + dynamic context + auto-compaction)!
   const abortCtrl = new AbortController();
   comp.streaming = true;
   comp.streamText = '';
   comp.streamThinking = '';
   comp.streamToolCalls = [];
   comp.streamStatus = 'Preparing context…';
+  comp.streamPromptTokens = 0;
+  comp.streamCostUsd = 0;
   comp.abortController = abortCtrl;
   renderAll();
   const scroller = document.getElementById('aiTurnsScroll');
@@ -5843,10 +6177,15 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
     planOnly,
     isProtected: protectedLock,
     token: state.settings.token || '',
+    signal: abortCtrl.signal,
+    fileCache: new Map(),
     onCodeEdits: async (effect) => {
       conv.branch = effect.branch;
       if (effect.prUrl) conv.prUrl = effect.prUrl;
       conv.status = 'active';
+    },
+    onCiResult: () => {
+      if (conv.branch) setTimeout(() => checkBranchCloudVerify(conv, true), 1500);
     },
     onWriteArtifact: async ({ filename, content }) => {
       const artPath = `${conv.folderPath}/artifacts/${filename}`;
@@ -5881,6 +6220,23 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
       mentions: mentionsSnapshot,
       planOnly,
     });
+
+    // Auto-compact older history smoothly if approaching context budget
+    const prePack = packConversationContext({
+      model: selectedModel,
+      systemPrompt,
+      compactedSummary: conv.compactedSummary || '',
+      compactedUpToTurnId: conv.compactedUpToTurnId || '',
+      historyTurns: historyBeforeSend,
+      userMessage: text,
+      userImages: images,
+    });
+    if (prePack.shouldAutoCompact) {
+      comp.streamStatus = `Auto-compacting ${prePack.compactionCandidates.length} older turns…`;
+      updateStreamingBubbleInDom();
+      await runConversationCompaction(conv, { silent: true, signal: abortCtrl.signal });
+    }
+
     const tools = getAiToolDefinitions({
       planOnly,
       hasCodeRepo: Boolean(boundOwner && boundRepo),
@@ -5891,17 +6247,24 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
       apiKey: orKey,
       model: selectedModel,
       systemPrompt,
+      compactedSummary: conv.compactedSummary || '',
+      compactedUpToTurnId: conv.compactedUpToTurnId || '',
       historyTurns: historyBeforeSend,
       userMessage: text,
       userImages: images,
       tools,
+      webSearch: useWebSearch,
+      maxRounds: 25,
       signal: abortCtrl.signal,
-      onToolExecute: (name, args) => executeAiTool(name, args, toolCtx),
-      onStreamUpdate: ({ text: sText, thinking: sThink, toolCalls: sTools, statusLabel }) => {
+      onToolExecute: (name, args, hooks) =>
+        executeAiTool(name, args, { ...toolCtx, onStatusUpdate: hooks?.onStatusUpdate }),
+      onStreamUpdate: ({ text: sText, thinking: sThink, toolCalls: sTools, statusLabel, promptTokens, costUsd }) => {
         comp.streamText = sText;
         comp.streamThinking = sThink;
         comp.streamToolCalls = sTools;
         comp.streamStatus = statusLabel;
+        if (promptTokens) comp.streamPromptTokens = promptTokens;
+        if (costUsd) comp.streamCostUsd = costUsd;
         updateStreamingBubbleInDom();
       },
     });
@@ -5914,10 +6277,14 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
       text: result.text,
       thinking: result.thinking || '',
       toolCalls: (result.toolCalls || []).map((tc) => ({ name: tc.name, summary: tc.summary })),
+      citations: result.citations || [],
+      usage: result.usage || null,
     };
     loaded.turns = [...loaded.turns, assistantTurn];
     conv.turnCount = loaded.turns.length;
     conv.updated = assistantTurn.timestamp;
+    if (result.usage?.promptTokens) conv.lastPromptTokens = result.usage.promptTokens;
+    if (result.usage?.costUsd) conv.totalCostUsd = (Number(conv.totalCostUsd) || 0) + result.usage.costUsd;
 
     comp.streaming = false;
     comp.abortController = null;
@@ -5971,11 +6338,18 @@ function renderAiTurnsHtml(turns, conv) {
       const tsLabel = t.timestamp ? String(t.timestamp).replace('T', ' ').slice(0, 16) : '';
       const tools = Array.isArray(t.toolCalls) ? t.toolCalls : [];
       const atts = Array.isArray(t.attachments) ? t.attachments : [];
+      const cites = Array.isArray(t.citations) ? t.citations : [];
+      const usageTag =
+        !isUser && t.usage?.totalTokens
+          ? `<span class="muted-chip" style="padding:0 5px;font-size:10px;">${formatTokenCompact(t.usage.totalTokens)} tok${
+              t.usage.costUsd ? ` · ${formatUsdCompact(t.usage.costUsd)}` : ''
+            }</span>`
+          : '';
       return `
         <article class="ai-turn ${isUser ? 'role-user' : 'role-assistant'}">
           <div class="ai-turn-head">
             <span class="ai-turn-role">${isUser ? 'You' : escapeHtml(t.model || 'Assistant')}</span>
-            <span>${escapeHtml(tsLabel)}</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;">${usageTag}<span>${escapeHtml(tsLabel)}</span></span>
           </div>
           ${
             !isUser && t.thinking
@@ -6015,6 +6389,25 @@ function renderAiTurnsHtml(turns, conv) {
               : ''
           }
           <div class="md-content">${renderMarkdown(t.text || '')}</div>
+          ${
+            cites.length
+              ? `<div class="ai-citations-row">
+                  <span class="ai-citations-label">🌐 Sources:</span>
+                  ${cites
+                    .slice(0, 6)
+                    .map((ct) => {
+                      let host = ct.title || ct.url;
+                      try {
+                        host = new URL(ct.url).hostname.replace(/^www\./, '');
+                      } catch {
+                        // ignore
+                      }
+                      return `<a class="ai-cite-chip" href="${escapeHtml(ct.url)}" target="_blank" rel="noopener" title="${escapeHtml(ct.title || ct.url)}">${escapeHtml(host)}&nbsp;↗</a>`;
+                    })
+                    .join('')}
+                </div>`
+              : ''
+          }
         </article>`;
     })
     .join('');
@@ -6107,6 +6500,7 @@ function renderFullChatsView(container) {
             ${vBadge}
           </div>
           <div class="ai-verify-actions">
+            <button type="button" class="btn btn-ghost btn-xs" id="aiViewDiffBtn">View Diff</button>
             <button type="button" class="btn btn-ghost btn-xs" id="aiCheckVerifyBtn">${verifyInfo?.loading ? 'Checking…' : 'Check Verify'}</button>
             ${verifyInfo?.htmlUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(verifyInfo.htmlUrl)}" target="_blank" rel="noopener">Run Log&nbsp;↗</a>` : ''}
             ${selected.prUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(selected.prUrl)}" target="_blank" rel="noopener">PR&nbsp;↗</a>` : ''}
@@ -6326,6 +6720,17 @@ function renderFullChatsView(container) {
       )
       .join('');
 
+    const quickCtx = packConversationContext({
+      model: activeModelId,
+      compactedSummary: selected.compactedSummary || '',
+      compactedUpToTurnId: selected.compactedUpToTurnId || '',
+      historyTurns: loadedAi?.turns || [],
+      userMessage: comp.text || '',
+      userImages: comp.pendingImages || [],
+    });
+    const ctxTokensDisplay = selected.lastPromptTokens || quickCtx.estimatedPromptTokens;
+    const ctxFillClass = quickCtx.fillPct >= 78 ? 'is-warn' : '';
+
     centerPaneHtml = `
       <div class="section-head ai-chat-head" style="flex-wrap:wrap;gap:8px;">
         <button type="button" class="icon-btn btn-xs mobile-chat-only" id="mobileChatBackBtn" title="Back to chats" aria-label="Back to chats">←</button>
@@ -6374,14 +6779,20 @@ function renderFullChatsView(container) {
               <span>${escapeHtml(activeModelObj.label)}</span>
               <span aria-hidden="true">▾</span>
             </button>
-            <button type="button" class="ai-mini-pill ${comp.mode === 'plan' ? 'is-plan' : 'active'}" id="aiModeToggleBtn" title="Agent mode can propose preview-branch edits; Plan Only is read-only">
+            <button type="button" class="ai-mini-pill ${comp.mode === 'plan' ? 'is-plan' : 'active'}" id="aiModeToggleBtn" title="Agent mode can patch code & run CI on preview branches; Plan Only is read-only">
               ${comp.mode === 'plan' ? 'Plan Only' : 'Agent'}
+            </button>
+            <button type="button" class="ai-mini-pill ${comp.webSearch ? 'active' : ''}" id="aiWebSearchToggleBtn" title="Toggle live OpenRouter Web Search with source citations">
+              🌐&nbsp;Web${comp.webSearch ? ' ON' : ''}
             </button>
             <button type="button" class="ai-mini-pill ${comp.activeSkills.length ? 'active' : ''}" id="aiSkillsPickerBtn" aria-haspopup="menu" aria-expanded="false" title="Attach global skills from _global/skills/">
               Skills${comp.activeSkills.length ? ` (${comp.activeSkills.length})` : ''}&nbsp;▾
             </button>
+            <button type="button" class="ai-mini-pill ${ctxFillClass}" id="aiContextMeterBtn" title="Inspect loaded model context, tokens, cost & compact history">
+              📊&nbsp;${formatTokenCompact(ctxTokensDisplay)}${selected.totalCostUsd ? ` · ${formatUsdCompact(selected.totalCostUsd)}` : ''}
+            </button>
             <button type="button" class="ai-mini-pill" id="aiMentionBtn" title="Attach @file, @material, @task, or @chat">@&nbsp;Context</button>
-            <button type="button" class="ai-mini-pill" id="aiSlashBtn" title="Slash commands (/plan, /review, /fix)">/&nbsp;Cmd</button>
+            <button type="button" class="ai-mini-pill" id="aiSlashBtn" title="Slash commands (/plan, /review, /fix, /verify, /compact)">/&nbsp;Cmd</button>
           </div>
           <div class="ai-composer-pills">
             <input type="file" id="aiImageFileInput" accept="image/*" multiple class="hidden" />
@@ -6441,6 +6852,7 @@ function renderFullChatsView(container) {
         : `No conversations in this filter yet. Click <strong>+ New</strong> to start one inside <strong>${escapeHtml(
             activeProjFilter || 'any project'
           )}</strong>.`;
+
     centerPaneHtml = `
       <div class="empty-state" style="margin:auto 0;">
         <p style="margin:0;">${statusHint}</p>
@@ -6733,7 +7145,8 @@ function renderFullChatsView(container) {
     toast('Copied AI conversation context!');
   });
 
-  // Preview Branch Verify & Merge Actions
+  // Preview Branch Verify, Diff & Merge Actions
+  container.querySelector('#aiViewDiffBtn')?.addEventListener('click', () => openBranchDiffModal(selected));
   container.querySelector('#aiCheckVerifyBtn')?.addEventListener('click', () => checkBranchCloudVerify(selected, false));
   container.querySelector('#aiMergeBranchBtn')?.addEventListener('click', () => mergeConversationBranchToMain(selected));
 
@@ -6782,6 +7195,15 @@ function renderFullChatsView(container) {
   container.querySelector('#aiModeToggleBtn')?.addEventListener('click', () => {
     comp.mode = comp.mode === 'plan' ? 'agent' : 'plan';
     renderFullChatsView(container);
+  });
+
+  container.querySelector('#aiWebSearchToggleBtn')?.addEventListener('click', () => {
+    comp.webSearch = !comp.webSearch;
+    renderFullChatsView(container);
+  });
+
+  container.querySelector('#aiContextMeterBtn')?.addEventListener('click', () => {
+    openContextInspectorModal(selected);
   });
 
   container.querySelector('#aiSkillsPickerBtn')?.addEventListener('click', (e) => {
@@ -6890,12 +7312,17 @@ function renderFullChatsView(container) {
       `;
       popupEl.classList.remove('hidden');
       popupEl.querySelectorAll('[data-pick-slash]').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', async () => {
           const cmd = hits[Number(btn.dataset.pickSlash)];
           if (!cmd) return;
+          closePopup();
+          if (cmd.action === 'compact') {
+            comp.text = '';
+            await runConversationCompaction(selected, { silent: false });
+            return;
+          }
           comp.mode = cmd.mode;
           comp.text = cmd.prefix;
-          closePopup();
           renderFullChatsView(container);
           setTimeout(() => document.getElementById('aiAppendInput')?.focus(), 10);
         });

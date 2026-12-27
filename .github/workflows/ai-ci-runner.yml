@@ -1,0 +1,146 @@
+name: AI Preview CI Runner (Sandboxed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: 'Allowlisted check preset (syntax | npm-test | npm-build)'
+        required: true
+        default: 'syntax'
+        type: choice
+        options:
+          - syntax
+          - npm-test
+          - npm-build
+
+permissions:
+  contents: write
+
+jobs:
+  ci-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce ai/** preview branch sandbox
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_name }}" != ai/* ]]; then
+            echo "Refused: ai-ci-runner only executes on ai/** preview branches (got '${{ github.ref_name }}')."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Run allowlisted check preset (${{ inputs.preset }})
+        id: check
+        continue-on-error: true
+        env:
+          PRESET: ${{ inputs.preset }}
+          SRC_BRANCH: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const { spawnSync } = require("child_process");
+
+            const preset = process.env.PRESET || "syntax";
+            const started = Date.now();
+            let stdout = "";
+            let stderr = "";
+            let exitCode = 0;
+
+            function runCmd(cmd, args) {
+              const r = spawnSync(cmd, args, { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+              if (r.stdout) stdout += r.stdout;
+              if (r.stderr) stderr += r.stderr;
+              if (r.error) stderr += "\n" + r.error.message;
+              return r.status ?? 1;
+            }
+
+            if (preset === "syntax") {
+              const jsFiles = [];
+              function walk(dir) {
+                for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                  if (ent.name === ".git" || ent.name === "node_modules" || ent.name === "verify-out") continue;
+                  const full = path.join(dir, ent.name);
+                  if (ent.isDirectory()) walk(full);
+                  else if (/\.(m?js|cjs)$/i.test(ent.name)) jsFiles.push(full);
+                }
+              }
+              walk(".");
+              for (const f of jsFiles) {
+                const code = runCmd("node", ["--check", f]);
+                if (code === 0) stdout += `OK: ${f}\n`;
+                else {
+                  stderr += `FAIL: ${f}\n`;
+                  exitCode = code;
+                }
+              }
+              if (!jsFiles.length) stdout += "No JS files found to syntax-check.\n";
+            } else if (preset === "npm-test") {
+              if (!fs.existsSync("package.json")) {
+                stdout = "No package.json present; skipped npm test.\n";
+              } else {
+                if (fs.existsSync("package-lock.json")) runCmd("npm", ["ci"]);
+                else runCmd("npm", ["install"]);
+                exitCode = runCmd("npm", ["test"]);
+              }
+            } else if (preset === "npm-build") {
+              if (!fs.existsSync("package.json")) {
+                stdout = "No package.json present; skipped npm build.\n";
+              } else {
+                if (fs.existsSync("package-lock.json")) runCmd("npm", ["ci"]);
+                else runCmd("npm", ["install"]);
+                exitCode = runCmd("npm", ["run", "build"]);
+              }
+            } else {
+              stderr = `Unknown preset: ${preset}\n`;
+              exitCode = 1;
+            }
+
+            const result = {
+              preset,
+              branch: process.env.SRC_BRANCH || "",
+              exitCode,
+              passed: exitCode === 0,
+              durationMs: Date.now() - started,
+              timestamp: new Date().toISOString(),
+              stdout: stdout.slice(0, 14000),
+              stderr: stderr.slice(0, 14000),
+            };
+            fs.mkdirSync("ci-out", { recursive: true });
+            fs.writeFileSync("ci-out/ci-result.json", JSON.stringify(result, null, 2) + "\n");
+            console.log(stdout);
+            if (stderr) console.error(stderr);
+            process.exit(exitCode);
+          '
+
+      - name: Publish ci-result.json to verify-shots Branch
+        if: always() && hashFiles('ci-out/ci-result.json') != ''
+        env:
+          SRC_BRANCH: ${{ github.ref_name }}
+        run: |
+          SLUG=$(echo "$SRC_BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
+          SHOT_BRANCH="verify-shots/$SLUG"
+          mkdir -p /tmp/cires
+          cp ci-out/ci-result.json /tmp/cires/ci-result.json
+          if git ls-remote --exit-code --heads origin "$SHOT_BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$SHOT_BRANCH" --depth=1
+            git checkout -B "$SHOT_BRANCH" "origin/$SHOT_BRANCH"
+          else
+            git checkout --orphan "$SHOT_BRANCH"
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp /tmp/cires/ci-result.json ./ci-result.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ci-result.json
+          git commit -m "CI check (${{ inputs.preset }}) for $SRC_BRANCH [skip ci]" || true
+          git push origin "$SHOT_BRANCH" --force
+
+      - name: Fail job if check failed
+        if: steps.check.outcome == 'failure'
+        run: exit 1
