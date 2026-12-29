@@ -148,9 +148,11 @@ try {
   // Verify scrolled mobile Tasks View dropdown bottom sheet stays inside viewport and is clickable
   await mPage.click('.mobile-bottom-nav [data-view="tasks"]');
   await mPage.waitForTimeout(300);
-  await mPage.evaluate(() => {
-    const vc = document.getElementById('viewContainer');
-    if (vc) vc.scrollTop = 180;
+  const scrolledOk = await mPage.evaluate(() => {
+    const vc = document.getElementById('mainView');
+    if (!vc) return false;
+    vc.scrollTop = 180;
+    return true;
   });
   await mPage.waitForTimeout(150);
   await mPage.click('#viewDropdownBtn');
@@ -165,7 +167,7 @@ try {
       parentIsBody: menu.parentElement === document.body,
     };
   });
-  report.checks.mobileTaskDropdownInViewport = ddCheck.visible && ddCheck.inViewport && ddCheck.parentIsBody;
+  report.checks.mobileTaskDropdownInViewport = scrolledOk && ddCheck.visible && ddCheck.inViewport && ddCheck.parentIsBody;
   if (ddCheck.visible) {
     await mPage.click('#viewDropdownMenu [data-pick-layout="cards"]');
     await mPage.waitForTimeout(250);

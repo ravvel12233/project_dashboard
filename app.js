@@ -447,6 +447,8 @@ function getTrackedDeployRepos(includeAll = false) {
 
   for (const p of merged) {
     if (list.length >= 1 + maxExtras) break;
+    // Without a PAT, never poll private repos (guaranteed 404/403 that wastes unauthenticated quota)
+    if (!hasPat && p.private) continue;
     const slug = String(p.repo || '').trim();
     if (!slug.includes('/')) continue;
     const key = slug.toLowerCase();
@@ -1509,14 +1511,19 @@ function getMergedProjects() {
     };
   });
 
-  // Graceful fallback only when GitHub API is rate-limited/offline so Projects never renders empty
-  if (list.length === 0 && state.repoSyncSource === 'curated-only') {
-    list = (state.projectsDoc.projects || []).map((ov) => {
+  // When unauthenticated or rate-limited, merge curated entries from data/projects.json
+  // that are absent from public liveRepos so private projects still appear cleanly (marked isLiveGitHub: false)
+  if (!state.settings.token || (list.length === 0 && state.repoSyncSource === 'curated-only')) {
+    const presentIds = new Set(list.map((x) => x.id.toLowerCase()));
+    const presentRepos = new Set(list.map((x) => String(x.repo || '').toLowerCase()));
+    for (const ov of state.projectsDoc.projects || []) {
       const id = ov.id || ov.name;
+      if (!id) continue;
+      const repoSlug = ov.repo || `${state.settings.owner || 'ravvel12233'}/${id}`;
+      if (presentIds.has(id.toLowerCase()) || presentRepos.has(repoSlug.toLowerCase())) continue;
       const manualStatus = ov.status && ov.status !== 'auto' ? normalizeProjectStatus(ov.status) : '';
       const resolvedStatus = manualStatus || deriveTaskBasedProjectStatus(id) || 'active';
-      const repoSlug = ov.repo || `${state.settings.owner || 'ravvel12233'}/${id}`;
-      return {
+      list.push({
         id,
         name: ov.name || id,
         title: ov.title || ov.name || id,
@@ -1535,8 +1542,8 @@ function getMergedProjects() {
         notes: ov.notes || '',
         tags: Array.isArray(ov.tags) ? ov.tags : [],
         isLiveGitHub: false,
-      };
-    });
+      });
+    }
   }
 
   list.sort((a, b) => {
@@ -1697,6 +1704,7 @@ function normalizeAiConvEntry(conv) {
     compactedUpToTurnId: conv.compactedUpToTurnId || '',
     totalCostUsd: Number(conv.totalCostUsd) || 0,
     lastPromptTokens: Number(conv.lastPromptTokens) || 0,
+    sourceLogFile: conv.sourceLogFile || '',
     sourceLogMtimeMs: Number.isFinite(Number(conv.sourceLogMtimeMs)) ? Number(conv.sourceLogMtimeMs) : undefined,
     sourceLogSize: Number.isFinite(Number(conv.sourceLogSize)) ? Number(conv.sourceLogSize) : undefined,
     turnCount: Number(conv.turnCount || 0),
@@ -1738,6 +1746,7 @@ function buildAiMetaPayload(conv, turnCount, updatedIso) {
     created: conv.created || updatedIso,
     updated: updatedIso,
   };
+  if (conv.sourceLogFile) payload.sourceLogFile = String(conv.sourceLogFile);
   if (Number.isFinite(Number(conv.sourceLogMtimeMs))) payload.sourceLogMtimeMs = Number(conv.sourceLogMtimeMs);
   if (Number.isFinite(Number(conv.sourceLogSize))) payload.sourceLogSize = Number(conv.sourceLogSize);
   return payload;
@@ -1745,8 +1754,8 @@ function buildAiMetaPayload(conv, turnCount, updatedIso) {
 
 function buildAiRepoIndexPayload() {
   const projects = (state.aiRepo.projects || []).map((p) => {
-    const convs = (state.aiRepo.conversations || []).filter(
-      (c) => String(c.project || '').toLowerCase() === String(p.id || '').toLowerCase()
+    const convs = (state.aiRepo.conversations || []).filter((c) =>
+      doesProjectMatch(c.project, p.id, c.repo, p.repo)
     );
     const latest = convs
       .map((c) => c.updated || '')
@@ -1977,42 +1986,65 @@ function getAiProjectsGrouped() {
   return { active, other, all };
 }
 
+const AI_LOAD_ERR_PREFIX = '__AI_LOAD_ERROR__:';
+const aiFileLoadsInFlight = new Map();
+
 async function loadAiRepoTextFile(repoPath) {
   if (!repoPath) return '';
   if (state.aiRepo.loadedFiles[repoPath] !== undefined) return state.aiRepo.loadedFiles[repoPath];
+  const inflightKey = `text:${repoPath}`;
+  if (aiFileLoadsInFlight.has(inflightKey)) return aiFileLoadsInFlight.get(inflightKey);
   const cfg = getAiRepoConfig();
-  try {
-    const res = await readExternalRepoFile({
-      owner: cfg.owner,
-      repo: cfg.repo,
-      branch: cfg.branch,
-      path: repoPath,
-      token: cfg.token,
-    });
-    state.aiRepo.loadedFiles[repoPath] = res.content;
-    return res.content;
-  } catch (err) {
-    return `_Unable to load \`${repoPath}\`: ${err.message}_`;
-  }
+  const promise = (async () => {
+    try {
+      const res = await readExternalRepoFile({
+        owner: cfg.owner,
+        repo: cfg.repo,
+        branch: cfg.branch,
+        path: repoPath,
+        token: cfg.token,
+      });
+      state.aiRepo.loadedFiles[repoPath] = res.content;
+      return res.content;
+    } catch (err) {
+      const sentinel = `${AI_LOAD_ERR_PREFIX}${err?.message || 'Unable to load file'}`;
+      state.aiRepo.loadedFiles[repoPath] = sentinel;
+      return sentinel;
+    } finally {
+      aiFileLoadsInFlight.delete(inflightKey);
+    }
+  })();
+  aiFileLoadsInFlight.set(inflightKey, promise);
+  return promise;
 }
 
 async function loadAiRepoAttachmentImage(repoPath) {
   if (!repoPath) return '';
-  if (state.aiRepo.loadedImages[repoPath]) return state.aiRepo.loadedImages[repoPath];
+  if (state.aiRepo.loadedImages[repoPath] !== undefined) return state.aiRepo.loadedImages[repoPath];
+  const inflightKey = `img:${repoPath}`;
+  if (aiFileLoadsInFlight.has(inflightKey)) return aiFileLoadsInFlight.get(inflightKey);
   const cfg = getAiRepoConfig();
-  try {
-    const dataUrl = await readExternalRepoDataUrl({
-      owner: cfg.owner,
-      repo: cfg.repo,
-      branch: cfg.branch,
-      path: repoPath,
-      token: cfg.token,
-    });
-    state.aiRepo.loadedImages[repoPath] = dataUrl;
-    return dataUrl;
-  } catch {
-    return '';
-  }
+  const promise = (async () => {
+    try {
+      const dataUrl = await readExternalRepoDataUrl({
+        owner: cfg.owner,
+        repo: cfg.repo,
+        branch: cfg.branch,
+        path: repoPath,
+        token: cfg.token,
+      });
+      state.aiRepo.loadedImages[repoPath] = dataUrl;
+      return dataUrl;
+    } catch (err) {
+      const sentinel = `${AI_LOAD_ERR_PREFIX}${err?.message || 'Unable to load image'}`;
+      state.aiRepo.loadedImages[repoPath] = sentinel;
+      return sentinel;
+    } finally {
+      aiFileLoadsInFlight.delete(inflightKey);
+    }
+  })();
+  aiFileLoadsInFlight.set(inflightKey, promise);
+  return promise;
 }
 
 async function ensureChatLoaded(chatId) {
@@ -2057,6 +2089,9 @@ async function ensureChatLoaded(chatId) {
           if (Number.isFinite(Number(parsedMeta.lastPromptTokens))) entry.lastPromptTokens = Number(parsedMeta.lastPromptTokens);
           if (parsedMeta.branch && !entry.branch) entry.branch = parsedMeta.branch;
           if (parsedMeta.prUrl && !entry.prUrl) entry.prUrl = parsedMeta.prUrl;
+          if (parsedMeta.sourceLogFile) entry.sourceLogFile = parsedMeta.sourceLogFile;
+          if (Number.isFinite(Number(parsedMeta.sourceLogMtimeMs))) entry.sourceLogMtimeMs = Number(parsedMeta.sourceLogMtimeMs);
+          if (Number.isFinite(Number(parsedMeta.sourceLogSize))) entry.sourceLogSize = Number(parsedMeta.sourceLogSize);
         } catch {
           // ignore malformed meta
         }
@@ -2168,8 +2203,12 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
 
   if (useAiRepo) {
     const nowIso = new Date().toISOString();
-    const projId = entry.project && entry.project !== 'general' ? entry.project : '_general';
-    const linkedProj = getMergedProjects().find((p) => p.id.toLowerCase() === projId.toLowerCase());
+    const rawProjId = entry.project && entry.project !== 'general' ? entry.project : '_general';
+    const existingAiProj = (state.aiRepo.projects || []).find((p) =>
+      doesProjectMatch(p.id, rawProjId, p.repo, entry.repo)
+    );
+    const projId = existingAiProj?.id || rawProjId;
+    const linkedProj = getMergedProjects().find((p) => doesProjectMatch(p.id, projId, p.repo, entry.repo));
     const slug = entry.slug || `${todayKey()}-${slugify(entry.title)}`;
     const folderPath = entry.folderPath || `projects/${projId}/conversations/${slug}`;
     const metaPath = `${folderPath}/meta.json`;
@@ -2209,8 +2248,8 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
 
     // Ensure project entry exists in state.aiRepo.projects
     const filesToCommit = [];
-    const projExists = (state.aiRepo.projects || []).some(
-      (p) => String(p.id || '').toLowerCase() === projId.toLowerCase()
+    const projExists = (state.aiRepo.projects || []).some((p) =>
+      doesProjectMatch(p.id, projId, p.repo, updatedConv.repo)
     );
     if (!projExists) {
       const newProjObj = {
@@ -2758,7 +2797,13 @@ function renderHomeView(container) {
           </div>
           <div class="bento-main-row">
             <span class="bento-big">${projects.length}</span>
-            <span class="badge badge-active">${projects.length ? 'Synced' : 'Static'}</span>
+            <span class="badge ${state.repoSyncSource === 'curated-only' ? 'badge-hold' : 'badge-active'}">${
+              state.repoSyncSource === 'curated-only'
+                ? 'Cached'
+                : state.settings.token
+                ? 'Synced'
+                : 'Public'
+            }</span>
           </div>
           <span class="bento-sub">${projects.length ? projects.slice(0, 2).map((p) => p.name).join(' · ') : 'Connect PAT for private repos'}</span>
         </button>
@@ -5382,7 +5427,7 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
   const rules = state.aiRepo.global?.rules || [];
   for (const r of rules.slice(0, 4)) {
     const txt = await loadAiRepoTextFile(r.path);
-    if (txt && !txt.startsWith('_Unable')) {
+    if (txt && !txt.startsWith(AI_LOAD_ERR_PREFIX) && !txt.startsWith('_Unable')) {
       sections.push(`\n## Global Rule: ${r.name}\n${txt.slice(0, 6000)}`);
       loadedRules.push({ name: r.name, chars: Math.min(txt.length, 6000) });
     }
@@ -5428,9 +5473,9 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
     const sk = allSkills.find((s) => s.id === skId);
     if (!sk) continue;
     const txt = await loadAiRepoTextFile(sk.path);
-    if (txt && !txt.startsWith('_Unable')) {
-      sections.push(`\n## Active Skill: ${sk.name}\n${txt.slice(0, 4500)}`);
-      loadedSkills.push({ name: sk.name, chars: Math.min(txt.length, 4500) });
+    if (txt && !txt.startsWith(AI_LOAD_ERR_PREFIX) && !txt.startsWith('_Unable')) {
+      sections.push(`\n## Active Skill: ${sk.name}\n${txt.slice(0, 30000)}`);
+      loadedSkills.push({ name: sk.name, chars: Math.min(txt.length, 30000) });
     }
   }
 
@@ -5438,9 +5483,9 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
   const mats = (projectMeta?.materials || []).filter((m) => m.name.endsWith('.md')).slice(0, 4);
   for (const m of mats) {
     const txt = await loadAiRepoTextFile(m.path);
-    if (txt && !txt.startsWith('_Unable')) {
-      sections.push(`\n## Project Material (${m.name})\n${txt.slice(0, 4500)}`);
-      loadedMaterials.push({ name: m.name, chars: Math.min(txt.length, 4500) });
+    if (txt && !txt.startsWith(AI_LOAD_ERR_PREFIX) && !txt.startsWith('_Unable')) {
+      sections.push(`\n## Project Material (${m.name})\n${txt.slice(0, 6000)}`);
+      loadedMaterials.push({ name: m.name, chars: Math.min(txt.length, 6000) });
     }
   }
 
@@ -5462,8 +5507,10 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
       }
     } else if (mn.kind === 'material' && mn.path) {
       const txt = await loadAiRepoTextFile(mn.path);
-      sections.push(`\n## Mentioned Material: @${mn.label}\n${txt.slice(0, 6000)}`);
-      loadedMentions.push({ label: `@material: ${mn.label}`, chars: Math.min(txt.length, 6000) });
+      if (txt && !txt.startsWith(AI_LOAD_ERR_PREFIX) && !txt.startsWith('_Unable')) {
+        sections.push(`\n## Mentioned Material: @${mn.label}\n${txt.slice(0, 6000)}`);
+        loadedMentions.push({ label: `@material: ${mn.label}`, chars: Math.min(txt.length, 6000) });
+      }
     } else if (mn.kind === 'task') {
       const taskObj = (state.tasksDoc.items || []).find((t) => t.id === mn.id);
       if (taskObj) {
@@ -5663,7 +5710,7 @@ async function persistAiConversationState(conv, commitMessage, extraFiles = []) 
 async function promoteArtifactToProjectMaterials(conv, artifact) {
   if (!conv || !artifact) return;
   const content = await loadAiRepoTextFile(artifact.path);
-  if (!content || content.startsWith('_Unable')) {
+  if (!content || content.startsWith(AI_LOAD_ERR_PREFIX) || content.startsWith('_Unable')) {
     toast('Could not load artifact content to promote.', 'err');
     return;
   }
@@ -6700,6 +6747,12 @@ function renderFullChatsView(container) {
           : allConvFiles[0]?.path || '';
       const activeFileObj = allConvFiles.find((f) => f.path === activePath) || null;
 
+      const renderLoadErrBox = (msg, kind, filePath) => `
+        <div class="empty-state" style="padding:14px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center;">
+          <span style="color:var(--rose);font-size:12px;">${escapeHtml(msg)}</span>
+          <button type="button" class="btn btn-xs" data-retry-ai-asset="${escapeHtml(kind)}" data-retry-path="${escapeHtml(filePath)}">↻ Retry</button>
+        </div>`;
+
       let previewHtml = '<div class="empty-state" style="padding:18px;">No artifacts, attachments, or scratch files yet. Ask the AI to write a plan or attach a screenshot.</div>';
       if (activeFileObj) {
         const isImg = /\.(png|jpe?g|webp|gif)$/i.test(activeFileObj.name);
@@ -6708,11 +6761,12 @@ function renderFullChatsView(container) {
 
         if (isImg) {
           const cachedImg = state.aiRepo.loadedImages[activeFileObj.path];
-          if (!cachedImg) {
+          if (cachedImg === undefined) {
             loadAiRepoAttachmentImage(activeFileObj.path).then(() => {
               if (state.view === 'chats') renderFullChatsView(container);
             });
           }
+          const isImgErr = typeof cachedImg === 'string' && cachedImg.startsWith(AI_LOAD_ERR_PREFIX);
           const imgIcon = activeFileObj.kind === 'attachment' ? '📎' : '🖼️';
           previewHtml = `
             <div class="ai-file-preview-card">
@@ -6721,9 +6775,11 @@ function renderFullChatsView(container) {
                 <span class="muted-chip">${Math.round((activeFileObj.size || 0) / 1024)} KB</span>
               </div>
               ${
-                cachedImg
-                  ? `<img class="ai-attachment-img" src="${cachedImg}" alt="${escapeHtml(activeFileObj.name)}" data-lightbox-title="${escapeHtml(activeFileObj.name)}" style="cursor:zoom-in;" />`
-                  : '<p style="color:var(--text-muted);font-size:12px;">Loading image from private repo…</p>'
+                cachedImg === undefined
+                  ? '<p style="color:var(--text-muted);font-size:12px;">Loading image from private repo…</p>'
+                  : isImgErr
+                  ? renderLoadErrBox(cachedImg.slice(AI_LOAD_ERR_PREFIX.length), 'img', activeFileObj.path)
+                  : `<img class="ai-attachment-img" src="${cachedImg}" alt="${escapeHtml(activeFileObj.name)}" data-lightbox-title="${escapeHtml(activeFileObj.name)}" style="cursor:zoom-in;" />`
               }
             </div>`;
         } else if (isHtml) {
@@ -6733,6 +6789,7 @@ function renderFullChatsView(container) {
               if (state.view === 'chats') renderFullChatsView(container);
             });
           }
+          const isHtmlErr = typeof cachedHtml === 'string' && cachedHtml.startsWith(AI_LOAD_ERR_PREFIX);
           const htmlMode = state.aiRepo.htmlPreviewMode || 'preview';
           previewHtml = `
             <div class="ai-file-preview-card">
@@ -6745,6 +6802,8 @@ function renderFullChatsView(container) {
               ${
                 cachedHtml === undefined
                   ? '<p style="color:var(--text-muted);font-size:12px;">Loading HTML prototype…</p>'
+                  : isHtmlErr
+                  ? renderLoadErrBox(cachedHtml.slice(AI_LOAD_ERR_PREFIX.length), 'text', activeFileObj.path)
                   : htmlMode === 'preview'
                   ? `<iframe class="ai-html-preview-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapeHtml(activeFileObj.name)}" srcdoc="${escapeHtml(cachedHtml)}"></iframe>`
                   : `<pre class="md-code" style="max-height:420px;overflow:auto;"><code>${escapeHtml(cachedHtml.slice(0, 60000))}${cachedHtml.length > 60000 ? '\n… (truncated source preview)' : ''}</code></pre>`
@@ -6757,6 +6816,7 @@ function renderFullChatsView(container) {
               if (state.view === 'chats') renderFullChatsView(container);
             });
           }
+          const isCodeErr = typeof cachedCode === 'string' && cachedCode.startsWith(AI_LOAD_ERR_PREFIX);
           const icon = activeFileObj.kind === 'scratch' ? '🧪' : '📄';
           previewHtml = `
             <div class="ai-file-preview-card">
@@ -6767,6 +6827,8 @@ function renderFullChatsView(container) {
               ${
                 cachedCode === undefined
                   ? '<p style="color:var(--text-muted);font-size:12px;">Loading file…</p>'
+                  : isCodeErr
+                  ? renderLoadErrBox(cachedCode.slice(AI_LOAD_ERR_PREFIX.length), 'text', activeFileObj.path)
                   : `<pre class="md-code" style="max-height:420px;overflow:auto;"><code>${escapeHtml(cachedCode.slice(0, 60000))}${cachedCode.length > 60000 ? '\n… (truncated preview)' : ''}</code></pre>`
               }
             </div>`;
@@ -6777,17 +6839,20 @@ function renderFullChatsView(container) {
               if (state.view === 'chats') renderFullChatsView(container);
             });
           }
+          const isMdErr = typeof cachedMd === 'string' && cachedMd.startsWith(AI_LOAD_ERR_PREFIX);
           previewHtml = `
             <div class="ai-file-preview-card">
               <div class="ai-artifact-actions">
                 <button type="button" class="btn btn-primary btn-xs" id="auxApproveArtifactBtn" data-art-name="${escapeHtml(activeFileObj.name)}">✓ Approve &amp; Proceed</button>
                 <button type="button" class="btn btn-xs" id="auxPromoteArtifactBtn" data-art-path="${escapeHtml(activeFileObj.path)}">↑ Promote to Project</button>
               </div>
-              <div class="md-content" style="font-size:12.5px;">${
-                cachedMd !== undefined
-                  ? renderMarkdown(parseFrontmatter(cachedMd).body || cachedMd)
-                  : '<p style="color:var(--text-muted);">Loading artifact…</p>'
-              }</div>
+              ${
+                cachedMd === undefined
+                  ? '<p style="color:var(--text-muted);">Loading artifact…</p>'
+                  : isMdErr
+                  ? renderLoadErrBox(cachedMd.slice(AI_LOAD_ERR_PREFIX.length), 'text', activeFileObj.path)
+                  : `<div class="md-content" style="font-size:12.5px;">${renderMarkdown(parseFrontmatter(cachedMd).body || cachedMd)}</div>`
+              }
             </div>`;
         }
       }
@@ -6841,17 +6906,23 @@ function renderFullChatsView(container) {
             if (state.view === 'chats') renderFullChatsView(container);
           });
         }
+        const isMatErr = typeof cached === 'string' && cached.startsWith(AI_LOAD_ERR_PREFIX);
         previewHtml = `
           <div class="ai-file-preview-card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px;">
               <strong style="font-size:12px;">${escapeHtml(activeMat.name)}</strong>
               <span class="badge">${escapeHtml(activeMat.group)}</span>
             </div>
-            <div class="md-content" style="font-size:12.5px;">${
-              cached !== undefined
-                ? renderMarkdown(parseFrontmatter(cached).body || cached)
-                : '<p style="color:var(--text-muted);">Loading material…</p>'
-            }</div>
+            ${
+              cached === undefined
+                ? '<p style="color:var(--text-muted);">Loading material…</p>'
+                : isMatErr
+                ? `<div class="empty-state" style="padding:14px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center;">
+                     <span style="color:var(--rose);font-size:12px;">${escapeHtml(cached.slice(AI_LOAD_ERR_PREFIX.length))}</span>
+                     <button type="button" class="btn btn-xs" data-retry-ai-asset="text" data-retry-path="${escapeHtml(activeMat.path)}">↻ Retry</button>
+                   </div>`
+                : `<div class="md-content" style="font-size:12.5px;">${renderMarkdown(parseFrontmatter(cached).body || cached)}</div>`
+            }
           </div>`;
       }
 
@@ -6961,7 +7032,7 @@ function renderFullChatsView(container) {
           <button type="button" class="btn btn-ghost btn-xs desktop-chat-action" id="copyExecPromptBtn" title="Copy conversation context">Copy</button>
           <button type="button" class="btn btn-ghost btn-xs desktop-chat-action" id="extractChatTaskBtn">+&nbsp;Task</button>
           <button type="button" class="btn btn-ghost btn-xs desktop-chat-action" id="editSelectedChatBtn">Edit</button>
-          <button type="button" class="btn btn-xs ${state.aiRepo.auxOpen ? 'btn-primary' : ''}" id="toggleAuxPaneBtn" title="Artifacts & Materials"><span class="desktop-chat-action">Artifacts</span><span class="mobile-chat-only">📄</span>&nbsp;(${artifacts.length + attachments.length})</button>
+          <button type="button" class="btn btn-xs ${state.aiRepo.auxOpen ? 'btn-primary' : ''}" id="toggleAuxPaneBtn" title="Artifacts & Materials"><span class="desktop-chat-action">Artifacts</span><span class="mobile-chat-only">📄</span>&nbsp;(${artifacts.length + attachments.length + (selected?.scratch?.length || 0)})</button>
           <button type="button" class="icon-btn btn-xs mobile-chat-only" id="mobileChatMoreBtn" aria-haspopup="menu" aria-expanded="false" title="Conversation actions" aria-label="Conversation actions">⋯</button>
           <button type="button" class="icon-btn btn-xs danger-icon desktop-chat-action" id="deleteSelectedChatBtn" title="Delete conversation" aria-label="Delete conversation">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -7166,7 +7237,7 @@ function renderFullChatsView(container) {
           <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
             <button type="button" class="icon-btn btn-xs mobile-chat-only" id="mobileAuxBackBtn" title="Back to chat" aria-label="Back to chat">←</button>
             <div class="pill-tabs">
-              <button type="button" class="pill-tab ${state.aiRepo.auxTab === 'artifacts' ? 'active' : ''}" data-aux-tab="artifacts">Artifacts (${artifacts.length + attachments.length})</button>
+              <button type="button" class="pill-tab ${state.aiRepo.auxTab === 'artifacts' ? 'active' : ''}" data-aux-tab="artifacts">Artifacts (${artifacts.length + attachments.length + (selected?.scratch?.length || 0)})</button>
               <button type="button" class="pill-tab ${state.aiRepo.auxTab === 'materials' ? 'active' : ''}" data-aux-tab="materials">Materials (${projMaterials.length + globalSkills.length + globalRules.length})</button>
             </div>
           </div>
@@ -7378,6 +7449,15 @@ function renderFullChatsView(container) {
   });
 
   // Aux Artifact Actions
+  container.querySelectorAll('[data-retry-ai-asset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const kind = btn.dataset.retryAiAsset;
+      const p = btn.dataset.retryPath;
+      if (kind === 'img') delete state.aiRepo.loadedImages[p];
+      else delete state.aiRepo.loadedFiles[p];
+      renderFullChatsView(container);
+    });
+  });
   container.querySelector('#auxHtmlModeBtn')?.addEventListener('click', (e) => {
     state.aiRepo.htmlPreviewMode = e.currentTarget.dataset.htmlMode || 'preview';
     renderFullChatsView(container);
@@ -8682,7 +8762,7 @@ function openChatEditorModal(existing, defaultProjectId = '') {
             .map(
               (p) =>
                 `<option value="${escapeHtml(p.id)}" ${
-                  String(c.project || '').toLowerCase() === p.id.toLowerCase() ? 'selected' : ''
+                  doesProjectMatch(c.project, p.id, c.repo, p.repo) ? 'selected' : ''
                 }>${escapeHtml(p.name || p.id)}${p.protected ? ' (Protected)' : ''}</option>`
             )
             .join('')}
