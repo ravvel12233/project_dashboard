@@ -5242,11 +5242,45 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
 
   // 1. Global Rules (_global/rules/*)
   const rules = state.aiRepo.global?.rules || [];
-  for (const r of rules.slice(0, 3)) {
+  for (const r of rules.slice(0, 4)) {
     const txt = await loadAiRepoTextFile(r.path);
     if (txt && !txt.startsWith('_Unable')) {
-      sections.push(`\n## Global Rule: ${r.name}\n${txt.slice(0, 3500)}`);
-      loadedRules.push({ name: r.name, chars: Math.min(txt.length, 3500) });
+      sections.push(`\n## Global Rule: ${r.name}\n${txt.slice(0, 6000)}`);
+      loadedRules.push({ name: r.name, chars: Math.min(txt.length, 6000) });
+    }
+  }
+
+  // 1b. Bound Repository Rules (AGENTS.md / GEMINI.md from the bound GitHub repo!)
+  if (owner && repo) {
+    const repoRuleKey = `repo_rules:${owner}/${repo}`.toLowerCase();
+    let repoRuleEntry = state.aiRepo.loadedFiles[repoRuleKey];
+    if (repoRuleEntry === undefined) {
+      repoRuleEntry = null;
+      for (const candidateFile of ['AGENTS.md', 'GEMINI.md']) {
+        try {
+          const rFile = await readExternalRepoFile({
+            owner,
+            repo,
+            branch: conv.branch || branch || 'main',
+            path: candidateFile,
+            token: state.settings.token || '',
+          });
+          if (rFile?.content?.trim()) {
+            repoRuleEntry = { file: candidateFile, content: rFile.content.trim() };
+            break;
+          }
+        } catch {
+          // try next candidate
+        }
+      }
+      state.aiRepo.loadedFiles[repoRuleKey] = repoRuleEntry;
+    }
+    if (repoRuleEntry?.content) {
+      sections.push(`\n## Repository Rules (${owner}/${repo}/${repoRuleEntry.file})\n${repoRuleEntry.content.slice(0, 6000)}`);
+      loadedRules.push({
+        name: `${repo}/${repoRuleEntry.file}`,
+        chars: Math.min(repoRuleEntry.content.length, 6000),
+      });
     }
   }
 
@@ -6934,7 +6968,13 @@ function renderFullChatsView(container) {
               </div>
             </button>`
               )
-              .join('') || '<div class="empty-state" style="padding:16px;">No conversations in this project yet.</div>'
+              .join('') ||
+            (state.aiRepo.source === 'needs-pat'
+              ? `<div class="empty-state" style="padding:18px 14px;">
+                  <p style="margin:0;font-size:12.5px;">Add your Fine-Grained GitHub PAT in Settings to unlock private repo <strong>${escapeHtml(repoSlug)}</strong> and all your synced chats.</p>
+                  <button type="button" class="btn btn-primary btn-xs" id="mobileListAiSettingsBtn">Open GitHub Settings</button>
+                </div>`
+              : '<div class="empty-state" style="padding:16px;">No conversations in this project yet.</div>')
           }
         </div>
       </section>
@@ -6971,6 +7011,7 @@ function renderFullChatsView(container) {
   container.querySelector('#aiSidebarNewProjBtn')?.addEventListener('click', () => openNewProjectModal());
   container.querySelector('#aiRepoSettingsMiniBtn')?.addEventListener('click', () => openSettingsModal('ai'));
   container.querySelector('#emptyAiSettingsBtn')?.addEventListener('click', () => openSettingsModal('ai'));
+  container.querySelector('#mobileListAiSettingsBtn')?.addEventListener('click', () => openSettingsModal('github'));
 
   container.querySelector('#toggleOtherAiProjectsBtn')?.addEventListener('click', () => {
     state.aiRepo.otherProjectsExpanded = !state.aiRepo.otherProjectsExpanded;
@@ -8874,8 +8915,8 @@ function openSettingsModal(initialTab = 'github') {
           <div class="form-field full">
             <label>Token Storage Scope</label>
             <select class="glass-select" name="tokenStorage">
-              <option value="local" ${s.tokenStorage === 'local' ? 'selected' : ''}>Remember on this device (localStorage — best for phone PWA)</option>
-              <option value="session" ${s.tokenStorage === 'session' ? 'selected' : ''}>Current tab session only (clears automatically when tab closes)</option>
+              <option value="local" ${s.tokenStorage === 'local' ? 'selected' : ''}>Remember on this device (localStorage)</option>
+              <option value="session" ${s.tokenStorage === 'session' ? 'selected' : ''}>Current tab only (sessionStorage)</option>
             </select>
           </div>
           <div class="modal-footer full" style="grid-column:1/-1;">

@@ -3017,6 +3017,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   width: min(600px, 100%);
   max-height: min(88dvh, 780px);
   overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
   background: var(--bg-floating);
@@ -3036,9 +3037,16 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 
 .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .modal-header h3 { margin: 0; font-family: var(--font-display); font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
-.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.form-field { display: flex; flex-direction: column; gap: 5px; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; max-width: 100%; }
+.form-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; max-width: 100%; }
 .form-field.full { grid-column: 1 / -1; }
+.form-field .glass-input,
+.form-field .glass-select,
+.form-field .glass-textarea,
+.form-field .custom-select-wrap,
+.form-field .custom-select-trigger { width: 100%; min-width: 0; max-width: 100%; }
+.custom-select-trigger { overflow: hidden; }
+.custom-select-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .form-field label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
 .form-hint { font-size: 12px; color: var(--text-muted); margin: 0; }
 .modal-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid var(--border-hairline); }
@@ -3705,9 +3713,9 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   .deploy-pop { min-width: 0; max-width: none; }
 
   .view-container {
-    padding: 4px 14px 78px;
+    padding: 8px 14px 104px;
   }
-  .mobile-view-title { display: block; }
+  .mobile-view-title { display: none; }
 
   /* Home Hero Compact Stack on Phone */
   .home-hero-head { margin-bottom: 14px; }
@@ -3832,8 +3840,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 
   .quick-add-row { flex-wrap: wrap; }
   .quick-add-row .glass-input { min-width: 100%; }
-  .form-grid { grid-template-columns: 1fr; }
-  .ctx-section-grid { grid-template-columns: 1fr; }
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .ctx-section-grid { grid-template-columns: minmax(0, 1fr); }
 
   /* Native Mobile Full-Height Drill-In AI Conversations (List <-> Chat <-> Artifacts) */
   .mobile-chat-only { display: inline-flex; }
