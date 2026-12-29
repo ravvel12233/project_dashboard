@@ -17,17 +17,21 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
 
-      - name: Install Playwright Chromium
+      - name: Install Playwright Chromium (Isolated Outside Repo)
         run: |
-          npm init -y >/dev/null 2>&1 || true
+          mkdir -p /tmp/pw-ci
+          cd /tmp/pw-ci
+          npm init -y >/dev/null 2>&1
           npm install --no-save playwright
           npx playwright install chromium
 
       - name: Run Desktop + Mobile Visual & Runtime Checks
         id: verify
         continue-on-error: true
+        env:
+          PW_DIR: /tmp/pw-ci
         run: node scripts/verify-ui-ci.mjs
 
       - name: Upload Verification Artifacts
@@ -45,13 +49,19 @@ jobs:
           SLUG=$(echo "$SRC_BRANCH" | sed 's/[^a-zA-Z0-9._-]/-/g')
           SHOT_BRANCH="verify-shots/$SLUG"
           mkdir -p /tmp/vshots
-          cp verify-out/* /tmp/vshots/ 2>/dev/null || true
-          git checkout --orphan "$SHOT_BRANCH"
-          git rm -rf . >/dev/null 2>&1 || true
-          cp /tmp/vshots/* . 2>/dev/null || true
+          cp verify-out/desktop-verify.png verify-out/mobile-verify.png verify-out/report.json /tmp/vshots/ 2>/dev/null || true
+          rm -rf verify-out ci-out
+          if git ls-remote --exit-code --heads origin "$SHOT_BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$SHOT_BRANCH" --depth=1
+            git checkout -B "$SHOT_BRANCH" "origin/$SHOT_BRANCH"
+          else
+            git checkout --orphan "$SHOT_BRANCH"
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp /tmp/vshots/desktop-verify.png /tmp/vshots/mobile-verify.png /tmp/vshots/report.json . 2>/dev/null || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add -- desktop-verify.png mobile-verify.png report.json 2>/dev/null || git add report.json
           git commit -m "Verify screenshots for $SRC_BRANCH [skip ci]" || true
           git push origin "$SHOT_BRANCH" --force
 

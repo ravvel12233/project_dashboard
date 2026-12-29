@@ -4,3 +4,7 @@
 *.key
 .DS_Store
 Thumbs.db
+node_modules/
+verify-out/
+ci-out/
+.playwright/

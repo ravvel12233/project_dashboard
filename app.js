@@ -1387,16 +1387,65 @@ function deriveTaskBasedProjectStatus(projectId) {
   return 'active';
 }
 
+function resolveProjectRepoKey(idOrRepo, explicitRepo = '') {
+  const cleanExp = String(explicitRepo || '').trim().toLowerCase();
+  if (cleanExp && cleanExp.includes('/')) return cleanExp;
+  const key = String(idOrRepo || '').trim().toLowerCase();
+  if (!key || key === '_general' || key === 'general' || key === 'unassigned') return key;
+  if (key.includes('/')) return key;
+  const aiP = (state.aiRepo?.projects || []).find(
+    (p) => String(p.id || '').toLowerCase() === key || String(p.repo || '').toLowerCase().endsWith('/' + key)
+  );
+  if (aiP?.repo) return String(aiP.repo).trim().toLowerCase();
+  const docP = (state.projectsDoc?.projects || []).find(
+    (p) =>
+      String(p.id || p.name || '').toLowerCase() === key ||
+      String(p.repo || '').toLowerCase().endsWith('/' + key)
+  );
+  if (docP?.repo) return String(docP.repo).trim().toLowerCase();
+  const liveR = (state.liveRepos || []).find(
+    (r) => String(r.name || '').toLowerCase() === key || String(r.fullName || '').toLowerCase() === key
+  );
+  if (liveR?.fullName) return String(liveR.fullName).trim().toLowerCase();
+  return key;
+}
+
+function doesProjectMatch(projA, projB, repoA = '', repoB = '') {
+  const a = String(projA || '').trim().toLowerCase();
+  const b = String(projB || '').trim().toLowerCase();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const ka = resolveProjectRepoKey(a, repoA);
+  const kb = resolveProjectRepoKey(b, repoB);
+  if (ka && kb && ka === kb) return true;
+  const shortA = ka.includes('/') ? ka.split('/').pop() : ka;
+  const shortB = kb.includes('/') ? kb.split('/').pop() : kb;
+  return Boolean(shortA && shortB && shortA === shortB);
+}
+
+function resolveCanonicalProjectId(projectId, repoHint = '') {
+  const clean = String(projectId || '').trim();
+  if (!clean || clean === '_general' || clean.toLowerCase() === 'general') return '';
+  const merged = getMergedProjects();
+  const liveHit = merged.find((p) => doesProjectMatch(p.id, clean, p.repo, repoHint));
+  if (liveHit?.id) return liveHit.id;
+  const docHit = (state.projectsDoc?.projects || []).find((p) =>
+    doesProjectMatch(p.id || p.name, clean, p.repo, repoHint)
+  );
+  if (docHit?.id) return docHit.id;
+  return clean;
+}
+
 function getProjectStatusMeta(projectId) {
   const key = String(projectId || '').trim().toLowerCase();
   if (!key || key === 'general' || key === 'unassigned') {
     return PROJECT_STATUS_META.active;
   }
-  const ov = (state.projectsDoc.projects || []).find(
-    (p) => (p.id || p.name || '').toLowerCase() === key || (p.repo || '').toLowerCase() === key
+  const ov = (state.projectsDoc.projects || []).find((p) =>
+    doesProjectMatch(p.id || p.name, key, p.repo)
   );
-  const repo = (state.liveRepos || []).find(
-    (r) => r.name.toLowerCase() === key || String(r.fullName || '').toLowerCase() === key
+  const repo = (state.liveRepos || []).find((r) =>
+    doesProjectMatch(r.name, key, r.fullName)
   );
 
   // Explicit manual override wins unless set to 'auto' or empty
@@ -1807,20 +1856,31 @@ function renderTurnsToMarkdownMirror(conv, turns) {
 
 function getAiProjectsGrouped() {
   const aiProjMap = new Map();
+  const matchedKeys = new Set();
+  const mergedProjects = getMergedProjects();
   for (const p of state.aiRepo.projects || []) {
-    aiProjMap.set(String(p.id || '').toLowerCase(), {
+    const pKey = String(p.id || '').toLowerCase();
+    const repoKey = resolveProjectRepoKey(p.id, p.repo);
+    const liveMatch = mergedProjects.find((r) => doesProjectMatch(r.id, p.id, r.repo, p.repo));
+    aiProjMap.set(pKey, {
       ...p,
-      conversationCount: (state.aiRepo.conversations || []).filter(
-        (c) => String(c.project || '').toLowerCase() === String(p.id || '').toLowerCase()
+      repo: p.repo || liveMatch?.repo || '',
+      conversationCount: (state.aiRepo.conversations || []).filter((c) =>
+        doesProjectMatch(c.project, p.id, c.repo, p.repo)
       ).length,
       protected: isRepoProtected(p.id) || isRepoProtected(p.repo) || Boolean(p.protected),
     });
+    matchedKeys.add(pKey);
+    if (repoKey) matchedKeys.add(repoKey);
+    if (liveMatch?.id) matchedKeys.add(String(liveMatch.id).toLowerCase());
+    if (liveMatch?.repo) matchedKeys.add(String(liveMatch.repo).toLowerCase());
   }
 
-  // Merge all live GitHub repos from Projects tab so every repo is selectable right away
-  for (const r of getMergedProjects()) {
+  // Merge all live GitHub repos from Projects tab so every repo is selectable right away (deduped by repo slug)
+  for (const r of mergedProjects) {
     const key = String(r.id || '').toLowerCase();
-    if (!aiProjMap.has(key)) {
+    const repoKey = resolveProjectRepoKey(r.id, r.repo);
+    if (!aiProjMap.has(key) && !matchedKeys.has(key) && (!repoKey || !matchedKeys.has(repoKey))) {
       aiProjMap.set(key, {
         id: r.id,
         name: r.name || r.id,
@@ -1830,12 +1890,14 @@ function getAiProjectsGrouped() {
         notes: r.notes || '',
         folderPath: `projects/${r.id}`,
         materials: [],
-        conversationCount: (state.aiRepo.conversations || []).filter(
-          (c) => String(c.project || '').toLowerCase() === key
+        conversationCount: (state.aiRepo.conversations || []).filter((c) =>
+          doesProjectMatch(c.project, r.id, c.repo, r.repo)
         ).length,
         lastUpdated: '',
         isLiveOnly: true,
       });
+      matchedKeys.add(key);
+      if (repoKey) matchedKeys.add(repoKey);
     }
   }
 
@@ -5135,12 +5197,12 @@ function getFilteredChats(query, status = 'all') {
   const q = String(query || '').trim().toLowerCase();
   const activeProj = state.aiRepo.activeProjectFilter || state.scopeProjectId || '';
   return (state.chatsIndexDoc.chats || []).filter((c) => {
-    if (activeProj && String(c.project || '').toLowerCase() !== activeProj.toLowerCase()) {
+    if (activeProj && !doesProjectMatch(c.project, activeProj, c.repo)) {
       return false;
     }
     if (status !== 'all' && (c.status || 'active') !== status) return false;
     if (q) {
-      const hay = `${c.title} ${c.summary || ''} ${c.project || ''} ${c.model || ''} ${(c.tags || []).join(' ')}`.toLowerCase();
+      const hay = `${c.title} ${c.summary || ''} ${c.project || ''} ${c.repo || ''} ${c.model || ''} ${(c.tags || []).join(' ')}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -5148,9 +5210,9 @@ function getFilteredChats(query, status = 'all') {
 }
 
 function buildExecutionPromptForChat(chat, body) {
-  const proj = getMergedProjects().find((p) => p.id.toLowerCase() === String(chat.project || '').toLowerCase());
+  const proj = getMergedProjects().find((p) => doesProjectMatch(p.id, chat.project, p.repo, chat.repo));
   const openTasks = (state.tasksDoc.items || [])
-    .filter((t) => !t.done && (!chat.project || String(t.projectId || '').toLowerCase() === String(chat.project).toLowerCase()))
+    .filter((t) => !t.done && (!chat.project || doesProjectMatch(t.projectId, chat.project, '', chat.repo)))
     .slice(0, 8);
 
   return [
@@ -6225,7 +6287,7 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
     onCreateTask: async (taskPayload) => {
       return createQuickTask({
         ...taskPayload,
-        projectId: conv.project === '_general' ? '' : conv.project || '',
+        projectId: resolveCanonicalProjectId(conv.project, conv.repo),
       });
     },
     onProposeNewProject: (proposal) => {
@@ -7131,7 +7193,7 @@ function renderFullChatsView(container) {
         } else if (action === 'task') {
           openTaskModal({
             title: `Follow up: ${selected.title}`,
-            projectId: selected.project === '_general' ? '' : selected.project || '',
+            projectId: resolveCanonicalProjectId(selected.project, selected.repo),
             kind: 'task',
             priority: 'medium',
             notes: `Source AI conversation: ${selected.folderPath || selected.path}`,
@@ -7162,7 +7224,7 @@ function renderFullChatsView(container) {
   container.querySelector('#extractChatTaskBtn')?.addEventListener('click', () => {
     openTaskModal({
       title: `Follow up: ${selected.title}`,
-      projectId: selected.project === '_general' ? '' : selected.project || '',
+      projectId: resolveCanonicalProjectId(selected.project, selected.repo),
       kind: 'task',
       priority: 'medium',
       notes: `Source AI conversation: ${selected.folderPath || selected.path}`,
@@ -7547,6 +7609,7 @@ function openModal(html) {
   lastModalTriggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const overlay = document.getElementById('modalOverlay');
   const card = document.getElementById('modalCard');
+  card.classList.remove('qc-modal-card');
   card.innerHTML = html;
   const heading = card.querySelector('.modal-header h3');
   if (heading) {
@@ -7566,7 +7629,9 @@ function closeModal() {
   const overlay = document.getElementById('modalOverlay');
   if (overlay.classList.contains('hidden')) return;
   overlay.classList.add('hidden');
-  document.getElementById('modalCard').innerHTML = '';
+  const card = document.getElementById('modalCard');
+  card.classList.remove('qc-modal-card');
+  card.innerHTML = '';
   if (lastModalTriggerEl && document.contains(lastModalTriggerEl)) {
     lastModalTriggerEl.focus();
   }
@@ -7689,6 +7754,7 @@ function openQuickCaptureModal({ mode = 'task', existing = null } = {}) {
   };
 
   const card = openModal('<div id="qcModalRoot"></div>');
+  card.classList.add('qc-modal-card');
 
   const renderContent = (focusTarget = '') => {
     const owner = state.settings.githubUsername || state.settings.owner || 'github';
@@ -7726,6 +7792,7 @@ function openQuickCaptureModal({ mode = 'task', existing = null } = {}) {
         activeMode === 'project'
           ? `
       <form id="qcProjectForm" class="qc-form">
+        <div class="qc-scroll-body">
         <!-- Cluster 1: Repository Name + Description -->
         <div class="qc-cluster">
           <input type="text" class="qc-title-input" id="qcRepoName" required value="${escapeHtml(draft.repoName)}" placeholder="Repository name (e.g. ai-assistant)" autocomplete="off" />
@@ -7826,6 +7893,7 @@ function openQuickCaptureModal({ mode = 'task', existing = null } = {}) {
           <span>Connected as <strong>@${escapeHtml(owner)}</strong> · Creates live repository on GitHub</span>
         </div>`
         }
+        </div>
 
         <div class="qc-footer">
           <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Cancel</button>
@@ -7836,6 +7904,7 @@ function openQuickCaptureModal({ mode = 'task', existing = null } = {}) {
       </form>`
           : `
       <form id="qcTaskForm" class="qc-form">
+        <div class="qc-scroll-body">
         <!-- Cluster 1: Title + Notes -->
         <div class="qc-cluster">
           <input type="text" class="qc-title-input" id="qcTaskTitle" required value="${escapeHtml(draft.title)}" placeholder="${
@@ -7958,6 +8027,7 @@ function openQuickCaptureModal({ mode = 'task', existing = null } = {}) {
           </div>`
               : ''
           }
+        </div>
         </div>
 
         <div class="qc-footer">

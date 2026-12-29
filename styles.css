@@ -3161,10 +3161,28 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 }
 
 /* Clustered Inset Cards (TapDeck Grouped-Row Architecture) */
+.modal-card.qc-modal-card {
+  overflow: hidden;
+  padding-bottom: 0;
+  gap: 10px;
+}
 .qc-form {
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.qc-scroll-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 12px;
 }
 .qc-cluster {
   border-radius: 14px;
@@ -3417,20 +3435,18 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   color: var(--rose);
 }
 
-/* Sticky Pill Modal Footer Buttons (Always Reachable Even When Details Expanded) */
+/* Solid Non-Overlapping Footer Below Scrollable Quick Capture Body */
 .qc-footer {
-  position: sticky;
-  bottom: -18px;
+  position: static;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 12px 0 8px;
-  margin-top: 6px;
-  margin-bottom: -8px;
+  padding: 10px 0 max(12px, env(safe-area-inset-bottom, 0px));
+  margin: 0;
   background: var(--bg-floating);
   border-top: 1px solid var(--border-hairline);
-  box-shadow: 0 -10px 18px -8px var(--bg-floating);
   flex-wrap: wrap;
   z-index: 2;
 }

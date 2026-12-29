@@ -9,6 +9,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 
 const rootDir = process.cwd();
 const outDir = path.join(rootDir, 'verify-out');
@@ -65,8 +66,16 @@ const report = {
   checks: {},
 };
 
+async function loadPlaywright() {
+  if (process.env.PW_DIR) {
+    const req = createRequire(path.join(process.env.PW_DIR, 'package.json'));
+    return req('playwright');
+  }
+  return await import('playwright');
+}
+
 try {
-  const { chromium } = await import('playwright');
+  const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ headless: true });
 
   // --- DESKTOP 1440x900 ---
@@ -91,7 +100,7 @@ try {
     await dPage.waitForTimeout(350);
     dViews[v] = !(await checkOverflow(dPage));
   }
-  await dPage.click('#openSettingsBtn');
+  await dPage.click('#sidebarSettingsBtn');
   await dPage.waitForTimeout(300);
   dViews.settings = !(await checkOverflow(dPage));
   report.checks.desktopOverflow = Object.values(dViews).every(Boolean);
@@ -127,9 +136,31 @@ try {
   }
   await mPage.click('#mobileMenuBtn');
   await mPage.waitForTimeout(250);
-  await mPage.click('#openSettingsBtn');
+  await mPage.click('#sidebarSettingsBtn');
   await mPage.waitForTimeout(300);
   mViews.settings = !(await checkOverflow(mPage));
+  await mPage.click('[data-close-modal]');
+  await mPage.waitForTimeout(200);
+
+  // Verify Quick Capture modal on mobile (no overflow, hidden Alt+N badge, non-occluded footer)
+  await mPage.click('.mobile-bottom-nav [data-view="home"]');
+  await mPage.waitForTimeout(250);
+  await mPage.click('#mobileFabNewTaskBtn');
+  await mPage.waitForTimeout(300);
+  const qcCheck = await mPage.evaluate(() => {
+    const kbd = document.querySelector('.qc-kbd');
+    const kbdVisible = kbd ? getComputedStyle(kbd).display !== 'none' : false;
+    const footer = document.querySelector('.qc-footer')?.getBoundingClientRect();
+    const scrollBody = document.querySelector('.qc-scroll-body')?.getBoundingClientRect();
+    return {
+      overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+      kbdHidden: !kbdVisible,
+      scrollClearOfFooter: scrollBody && footer ? scrollBody.bottom <= footer.top + 2 : true,
+    };
+  });
+  mViews.quickCapture = !qcCheck.overflow;
+  report.checks.mobileQcKbdHidden = qcCheck.kbdHidden;
+  report.checks.mobileQcFooterClear = qcCheck.scrollClearOfFooter;
 
   report.checks.mobileOverflow = Object.values(mViews).every(Boolean);
   report.checks.mobileViews = mViews;
