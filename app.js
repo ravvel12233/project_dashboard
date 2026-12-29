@@ -1774,6 +1774,12 @@ async function loadAiConversationsRepo() {
     state.aiRepo.source = 'none';
     return;
   }
+  if (!cfg.token) {
+    state.aiRepo.connected = false;
+    state.aiRepo.source = 'needs-pat';
+    state.aiRepo.errorMsg = `Add your GitHub PAT in Settings to connect private repo ${cfg.owner}/${cfg.repo}.`;
+    return;
+  }
 
   try {
     const res = await readExternalRepoFile({

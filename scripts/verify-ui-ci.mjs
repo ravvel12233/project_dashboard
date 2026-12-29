@@ -78,13 +78,26 @@ try {
   const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ headless: true });
 
+  const attachListeners = (page, label) => {
+    page.on('console', (m) => {
+      if (m.type() !== 'error') return;
+      const txt = m.text();
+      // Shared GitHub Actions runner IPs occasionally receive unauthenticated 403 rate-limit responses from api.github.com
+      if (/status of 403\b/i.test(txt)) return;
+      report.consoleErrors.push(`[${label}] ${txt}`);
+    });
+    page.on('pageerror', (e) => report.pageErrors.push(`[${label}] ${e.message}`));
+    page.on('response', (res) => {
+      if (res.status() >= 400 && res.url().startsWith('http://127.0.0.1:')) {
+        report.consoleErrors.push(`[${label}] Local HTTP ${res.status()}: ${res.url()}`);
+      }
+    });
+  };
+
   // --- DESKTOP 1440x900 ---
   const dCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const dPage = await dCtx.newPage();
-  dPage.on('console', (m) => {
-    if (m.type() === 'error') report.consoleErrors.push(`[desktop] ${m.text()}`);
-  });
-  dPage.on('pageerror', (e) => report.pageErrors.push(`[desktop] ${e.message}`));
+  attachListeners(dPage, 'desktop');
 
   await dPage.goto('http://127.0.0.1:4173/', { waitUntil: 'networkidle' });
   await dPage.waitForTimeout(900);
@@ -110,10 +123,7 @@ try {
   // --- MOBILE 390x844 ---
   const mCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const mPage = await mCtx.newPage();
-  mPage.on('console', (m) => {
-    if (m.type() === 'error') report.consoleErrors.push(`[mobile] ${m.text()}`);
-  });
-  mPage.on('pageerror', (e) => report.pageErrors.push(`[mobile] ${e.message}`));
+  attachListeners(mPage, 'mobile');
 
   await mPage.goto('http://127.0.0.1:4173/', { waitUntil: 'networkidle' });
   await mPage.waitForTimeout(900);
