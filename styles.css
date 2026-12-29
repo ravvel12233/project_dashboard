@@ -3461,6 +3461,14 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   font-weight: 700;
 }
 
+.ai-html-preview-frame {
+  width: 100%;
+  height: 440px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: #ffffff;
+}
+
 .cmd-list { display: flex; flex-direction: column; gap: 3px; max-height: 360px; overflow-y: auto; }
 .cmd-item {
   display: flex;
@@ -3861,6 +3869,9 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   .form-grid { grid-template-columns: minmax(0, 1fr); }
   .ctx-section-grid { grid-template-columns: minmax(0, 1fr); }
   .qc-kbd { display: none; }
+  .cmd-trigger kbd { display: none; }
+  .task-meta { gap: 4px 10px; }
+  .task-meta-sep { display: none; }
   .modal-footer { gap: 6px; }
   .modal-footer .btn-sm { padding: 6px 10px; font-size: 12px; }
 

@@ -144,6 +144,33 @@ try {
     await mPage.waitForTimeout(350);
     mViews[v] = !(await checkOverflow(mPage));
   }
+
+  // Verify scrolled mobile Tasks View dropdown bottom sheet stays inside viewport and is clickable
+  await mPage.click('.mobile-bottom-nav [data-view="tasks"]');
+  await mPage.waitForTimeout(300);
+  await mPage.evaluate(() => {
+    const vc = document.getElementById('viewContainer');
+    if (vc) vc.scrollTop = 180;
+  });
+  await mPage.waitForTimeout(150);
+  await mPage.click('#viewDropdownBtn');
+  await mPage.waitForTimeout(260);
+  const ddCheck = await mPage.evaluate(() => {
+    const menu = document.getElementById('viewDropdownMenu');
+    if (!menu || menu.classList.contains('hidden')) return { visible: false, inViewport: false };
+    const r = menu.getBoundingClientRect();
+    return {
+      visible: true,
+      inViewport: r.top >= 0 && r.bottom <= window.innerHeight + 2 && r.height > 40,
+      parentIsBody: menu.parentElement === document.body,
+    };
+  });
+  report.checks.mobileTaskDropdownInViewport = ddCheck.visible && ddCheck.inViewport && ddCheck.parentIsBody;
+  if (ddCheck.visible) {
+    await mPage.click('#viewDropdownMenu [data-pick-layout="cards"]');
+    await mPage.waitForTimeout(250);
+  }
+  if (!report.checks.mobileTaskDropdownInViewport) report.passed = false;
   await mPage.click('#mobileMenuBtn');
   await mPage.waitForTimeout(250);
   await mPage.click('#sidebarSettingsBtn');

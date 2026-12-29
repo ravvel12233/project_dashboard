@@ -1096,6 +1096,27 @@ function positionGlobalPopover(pop, anchorEl, preferredWidth = 200) {
   pop.style.top = `${Math.round(top)}px`;
 }
 
+const portaledFilterParents = new Map();
+function restorePortaledFilterMenus() {
+  document.querySelectorAll('body > .filter-dropdown-menu').forEach((menu) => {
+    menu.classList.add('hidden');
+    const orig = portaledFilterParents.get(menu);
+    if (orig && document.contains(orig)) orig.appendChild(menu);
+    else menu.remove();
+    portaledFilterParents.delete(menu);
+  });
+}
+
+function closePopoverAndTaskMenus() {
+  restorePortaledFilterMenus();
+  if (state.taskFilter.openMenu) {
+    state.taskFilter.openMenu = null;
+    document.querySelectorAll('.filter-dropdown-menu').forEach((m) => m.classList.add('hidden'));
+    document.querySelectorAll('[aria-haspopup="menu"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
+    document.getElementById('mobileSheetScrim')?.classList.add('hidden');
+  }
+}
+
 function openPopoverMenu({ anchorEl, title = '', items = [], currentValue = '', searchable = false, width = 204, onSelect }) {
   const pop = document.getElementById('globalPopoverMenu');
   if (!pop || !anchorEl) return;
@@ -1107,13 +1128,7 @@ function openPopoverMenu({ anchorEl, title = '', items = [], currentValue = '', 
   }
 
   closeGlobalPopover();
-  // Close any open Tasks inline dropdown menu too
-  if (state.taskFilter.openMenu) {
-    state.taskFilter.openMenu = null;
-    document.querySelectorAll('.filter-dropdown-menu').forEach((m) => m.classList.add('hidden'));
-    document.querySelectorAll('[aria-haspopup="menu"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
-    document.getElementById('mobileSheetScrim')?.classList.add('hidden');
-  }
+  closePopoverAndTaskMenus();
 
   activePopoverAnchor = anchorEl;
   anchorEl.classList.add('is-open');
@@ -1467,7 +1482,7 @@ function getMergedProjects() {
     if (k2) overrides.set(k2, p);
   }
 
-  const list = (state.liveRepos || []).map((r) => {
+  let list = (state.liveRepos || []).map((r) => {
     const ov = overrides.get(r.name.toLowerCase()) || overrides.get(String(r.fullName || '').toLowerCase()) || null;
     const manualStatus = ov?.status && ov.status !== 'auto' ? normalizeProjectStatus(ov.status) : '';
     const autoStatus = deriveTaskBasedProjectStatus(r.name) || (r.archived ? 'closed' : 'active');
@@ -1493,6 +1508,36 @@ function getMergedProjects() {
       isLiveGitHub: true,
     };
   });
+
+  // Graceful fallback only when GitHub API is rate-limited/offline so Projects never renders empty
+  if (list.length === 0 && state.repoSyncSource === 'curated-only') {
+    list = (state.projectsDoc.projects || []).map((ov) => {
+      const id = ov.id || ov.name;
+      const manualStatus = ov.status && ov.status !== 'auto' ? normalizeProjectStatus(ov.status) : '';
+      const resolvedStatus = manualStatus || deriveTaskBasedProjectStatus(id) || 'active';
+      const repoSlug = ov.repo || `${state.settings.owner || 'ravvel12233'}/${id}`;
+      return {
+        id,
+        name: ov.name || id,
+        title: ov.title || ov.name || id,
+        repo: repoSlug,
+        htmlUrl: `https://github.com/${repoSlug}`,
+        liveUrl: ov.liveUrl || '',
+        language: ov.language || '',
+        stars: 0,
+        openIssues: 0,
+        private: id !== 'project_dashboard',
+        defaultBranch: 'main',
+        pushedAt: '',
+        status: resolvedStatus,
+        rawStatus: ov.status || 'auto',
+        pinned: Boolean(ov.pinned),
+        notes: ov.notes || '',
+        tags: Array.isArray(ov.tags) ? ov.tags : [],
+        isLiveGitHub: false,
+      };
+    });
+  }
 
   list.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -4319,6 +4364,7 @@ function renderTasksView(container) {
   ];
   const layoutLabels = { list: 'List', cards: 'Cards', table: 'Table', board: 'Board' };
 
+  restorePortaledFilterMenus();
   document.getElementById('mobileSheetScrim')?.classList.toggle('hidden', !f.openMenu);
 
   container.innerHTML = `
@@ -4994,15 +5040,26 @@ function renderTasksView(container) {
 
   const toggleMenu = (name) => {
     closeGlobalPopover();
-    state.taskFilter.openMenu = state.taskFilter.openMenu === name ? null : name;
+    const nextMenu = state.taskFilter.openMenu === name ? null : name;
+    restorePortaledFilterMenus();
+    state.taskFilter.openMenu = nextMenu;
+    const isMobileViewport = window.innerWidth <= 820;
     for (const key of ['status', 'type', 'project', 'group', 'view']) {
       const isOpen = state.taskFilter.openMenu === key;
-      container.querySelector(`#${key}DropdownMenu`)?.classList.toggle('hidden', !isOpen);
-      container.querySelector(`#${key}DropdownBtn`)?.setAttribute('aria-expanded', String(isOpen));
+      const menuEl = document.getElementById(`${key}DropdownMenu`);
+      const btnEl = container.querySelector(`#${key}DropdownBtn`);
+      if (isOpen && menuEl && isMobileViewport) {
+        if (menuEl.parentElement && menuEl.parentElement !== document.body) {
+          portaledFilterParents.set(menuEl, menuEl.parentElement);
+        }
+        document.body.appendChild(menuEl);
+      }
+      menuEl?.classList.toggle('hidden', !isOpen);
+      btnEl?.setAttribute('aria-expanded', String(isOpen));
     }
     document.getElementById('mobileSheetScrim')?.classList.toggle('hidden', !state.taskFilter.openMenu);
     if (state.taskFilter.openMenu === 'project') {
-      setTimeout(() => container.querySelector('#projectDropdownSearch')?.focus(), 10);
+      setTimeout(() => document.getElementById('projectDropdownSearch')?.focus(), 10);
     }
   };
 
@@ -5070,7 +5127,8 @@ function renderTasksView(container) {
   // Project dropdown live search
   container.querySelector('#projectDropdownSearch')?.addEventListener('input', (e) => {
     state.taskFilter.projectSearch = e.target.value;
-    const listEl = container.querySelector('#projectDropdownList');
+    const listEl = document.getElementById('projectDropdownList');
+    if (!listEl) return;
     const q = e.target.value.trim().toLowerCase();
     const hits = projectOptions.filter((p) => !q || p.name.toLowerCase().includes(q));
     listEl.innerHTML = `
@@ -5096,12 +5154,14 @@ function renderTasksView(container) {
   });
 
   function bindProjectPickers() {
-    container.querySelectorAll('[data-pick-project]').forEach((btn) => {
+    const scopeRoot = document.getElementById('projectDropdownMenu') || container;
+    scopeRoot.querySelectorAll('[data-pick-project]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.scopeProjectId = btn.dataset.pickProject;
         state.taskFilter.activeFolderProject = null;
         state.taskFilter.openMenu = null;
         state.taskFilter.projectSearch = '';
+        restorePortaledFilterMenus();
         renderAll();
       });
     });
@@ -6624,13 +6684,15 @@ function renderFullChatsView(container) {
     `;
   }
 
-  // --- Right Auxiliary Pane (Artifacts & Materials) ---
+  // --- Right Auxiliary Pane (Artifacts, Attachments & Scratch) ---
   let auxBodyHtml = '';
   if (selected) {
     if (state.aiRepo.auxTab === 'artifacts') {
+      const scratchFiles = selected.scratch || [];
       const allConvFiles = [
         ...artifacts.map((a) => ({ ...a, kind: 'artifact' })),
         ...attachments.map((a) => ({ ...a, kind: 'attachment' })),
+        ...scratchFiles.map((a) => ({ ...a, kind: 'scratch' })),
       ];
       const activePath =
         state.aiRepo.activeFilePath && allConvFiles.some((f) => f.path === state.aiRepo.activeFilePath)
@@ -6638,25 +6700,74 @@ function renderFullChatsView(container) {
           : allConvFiles[0]?.path || '';
       const activeFileObj = allConvFiles.find((f) => f.path === activePath) || null;
 
-      let previewHtml = '<div class="empty-state" style="padding:18px;">No artifacts or attachments yet. Ask the AI to write a plan or attach a screenshot.</div>';
+      let previewHtml = '<div class="empty-state" style="padding:18px;">No artifacts, attachments, or scratch files yet. Ask the AI to write a plan or attach a screenshot.</div>';
       if (activeFileObj) {
-        if (activeFileObj.kind === 'attachment' && /\.(png|jpe?g|webp|gif)$/i.test(activeFileObj.name)) {
+        const isImg = /\.(png|jpe?g|webp|gif)$/i.test(activeFileObj.name);
+        const isHtml = /\.html?$/i.test(activeFileObj.name);
+        const isCode = /\.(m?js|cjs|ts|tsx|jsx|json|css|ps1|sh|py|ya?ml|sql|txt)$/i.test(activeFileObj.name);
+
+        if (isImg) {
           const cachedImg = state.aiRepo.loadedImages[activeFileObj.path];
           if (!cachedImg) {
             loadAiRepoAttachmentImage(activeFileObj.path).then(() => {
               if (state.view === 'chats') renderFullChatsView(container);
             });
           }
+          const imgIcon = activeFileObj.kind === 'attachment' ? '📎' : '🖼️';
           previewHtml = `
             <div class="ai-file-preview-card">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <strong style="font-size:12px;">📎 ${escapeHtml(activeFileObj.name)}</strong>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px;">
+                <strong style="font-size:12px;overflow-wrap:anywhere;">${imgIcon} ${escapeHtml(activeFileObj.name)}</strong>
                 <span class="muted-chip">${Math.round((activeFileObj.size || 0) / 1024)} KB</span>
               </div>
               ${
                 cachedImg
                   ? `<img class="ai-attachment-img" src="${cachedImg}" alt="${escapeHtml(activeFileObj.name)}" data-lightbox-title="${escapeHtml(activeFileObj.name)}" style="cursor:zoom-in;" />`
                   : '<p style="color:var(--text-muted);font-size:12px;">Loading image from private repo…</p>'
+              }
+            </div>`;
+        } else if (isHtml) {
+          const cachedHtml = state.aiRepo.loadedFiles[activeFileObj.path];
+          if (cachedHtml === undefined) {
+            loadAiRepoTextFile(activeFileObj.path).then(() => {
+              if (state.view === 'chats') renderFullChatsView(container);
+            });
+          }
+          const htmlMode = state.aiRepo.htmlPreviewMode || 'preview';
+          previewHtml = `
+            <div class="ai-file-preview-card">
+              <div class="ai-artifact-actions" style="justify-content:space-between;align-items:center;">
+                <strong style="font-size:12px;overflow-wrap:anywhere;">🌐 ${escapeHtml(activeFileObj.name)}</strong>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="btn btn-xs ${htmlMode === 'preview' ? 'btn-primary' : 'btn-ghost'}" id="auxHtmlModeBtn" data-html-mode="${htmlMode === 'preview' ? 'source' : 'preview'}">${htmlMode === 'preview' ? 'View Source' : 'Live Preview'}</button>
+                </div>
+              </div>
+              ${
+                cachedHtml === undefined
+                  ? '<p style="color:var(--text-muted);font-size:12px;">Loading HTML prototype…</p>'
+                  : htmlMode === 'preview'
+                  ? `<iframe class="ai-html-preview-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapeHtml(activeFileObj.name)}" srcdoc="${escapeHtml(cachedHtml)}"></iframe>`
+                  : `<pre class="md-code" style="max-height:420px;overflow:auto;"><code>${escapeHtml(cachedHtml.slice(0, 60000))}${cachedHtml.length > 60000 ? '\n… (truncated source preview)' : ''}</code></pre>`
+              }
+            </div>`;
+        } else if (isCode) {
+          const cachedCode = state.aiRepo.loadedFiles[activeFileObj.path];
+          if (cachedCode === undefined) {
+            loadAiRepoTextFile(activeFileObj.path).then(() => {
+              if (state.view === 'chats') renderFullChatsView(container);
+            });
+          }
+          const icon = activeFileObj.kind === 'scratch' ? '🧪' : '📄';
+          previewHtml = `
+            <div class="ai-file-preview-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px;">
+                <strong style="font-size:12px;overflow-wrap:anywhere;">${icon} ${escapeHtml(activeFileObj.name)}</strong>
+                <span class="muted-chip">${Math.round((activeFileObj.size || 0) / 1024)} KB</span>
+              </div>
+              ${
+                cachedCode === undefined
+                  ? '<p style="color:var(--text-muted);font-size:12px;">Loading file…</p>'
+                  : `<pre class="md-code" style="max-height:420px;overflow:auto;"><code>${escapeHtml(cachedCode.slice(0, 60000))}${cachedCode.length > 60000 ? '\n… (truncated preview)' : ''}</code></pre>`
               }
             </div>`;
         } else {
@@ -6687,13 +6798,23 @@ function renderFullChatsView(container) {
             allConvFiles.length
               ? `<div class="ai-files-grid">
                   ${allConvFiles
-                    .map(
-                      (f) => `
+                    .map((f) => {
+                      const icon =
+                        f.kind === 'attachment'
+                          ? '📎'
+                          : f.kind === 'scratch'
+                          ? '🧪'
+                          : /\.(png|jpe?g|webp|gif)$/i.test(f.name)
+                          ? '🖼️'
+                          : /\.html?$/i.test(f.name)
+                          ? '🌐'
+                          : '📄';
+                      return `
                     <button type="button" class="ai-file-chip ${f.path === activePath ? 'active' : ''}" data-pick-ai-file="${escapeHtml(f.path)}">
-                      <span>${f.kind === 'attachment' ? '📎' : '📄'}</span>
+                      <span>${icon}</span>
                       <span>${escapeHtml(f.name)}</span>
-                    </button>`
-                    )
+                    </button>`;
+                    })
                     .join('')}
                 </div>`
               : ''
@@ -7257,6 +7378,10 @@ function renderFullChatsView(container) {
   });
 
   // Aux Artifact Actions
+  container.querySelector('#auxHtmlModeBtn')?.addEventListener('click', (e) => {
+    state.aiRepo.htmlPreviewMode = e.currentTarget.dataset.htmlMode || 'preview';
+    renderFullChatsView(container);
+  });
   container.querySelector('#auxApproveArtifactBtn')?.addEventListener('click', (e) => {
     const artName = e.currentTarget.dataset.artName;
     state.aiRepo.composer.mode = 'agent';
@@ -9396,6 +9521,7 @@ function setView(view) {
     state.aiRepo.mobilePane = 'list';
   }
   state.view = view;
+  restorePortaledFilterMenus();
   state.taskFilter.openMenu = null;
   document.getElementById('mobileSheetScrim')?.classList.add('hidden');
   closeGlobalPopover();
@@ -9510,12 +9636,7 @@ function wireGlobalEvents() {
   });
 
   const closeTaskDropdowns = () => {
-    if (state.taskFilter.openMenu) {
-      state.taskFilter.openMenu = null;
-      document.querySelectorAll('.filter-dropdown-menu').forEach((m) => m.classList.add('hidden'));
-      document.querySelectorAll('[aria-haspopup="menu"]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
-    }
-    document.getElementById('mobileSheetScrim')?.classList.add('hidden');
+    closePopoverAndTaskMenus();
     closeGlobalPopover();
   };
 
