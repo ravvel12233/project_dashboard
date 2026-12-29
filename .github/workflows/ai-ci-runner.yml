@@ -60,11 +60,20 @@ jobs:
               return r.status ?? 1;
             }
 
+            function installDeps() {
+              return fs.existsSync("package-lock.json") ? runCmd("npm", ["ci"]) : runCmd("npm", ["install"]);
+            }
+
+            const pkg = fs.existsSync("package.json")
+              ? JSON.parse(fs.readFileSync("package.json", "utf8"))
+              : null;
+
             if (preset === "syntax") {
+              const SKIP_DIRS = new Set([".git", "node_modules", "verify-out", "ci-out", "dist", "build", "downloaded", ".wrangler"]);
               const jsFiles = [];
               function walk(dir) {
                 for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-                  if (ent.name === ".git" || ent.name === "node_modules" || ent.name === "verify-out") continue;
+                  if (SKIP_DIRS.has(ent.name)) continue;
                   const full = path.join(dir, ent.name);
                   if (ent.isDirectory()) walk(full);
                   else if (/\.(m?js|cjs)$/i.test(ent.name)) jsFiles.push(full);
@@ -79,22 +88,29 @@ jobs:
                   exitCode = code;
                 }
               }
-              if (!jsFiles.length) stdout += "No JS files found to syntax-check.\n";
+              if (pkg?.scripts?.typecheck) {
+                const ic = installDeps();
+                if (ic !== 0) exitCode = ic;
+                else {
+                  const tc = runCmd("npm", ["run", "typecheck"]);
+                  if (tc !== 0) exitCode = tc;
+                }
+              } else if (!jsFiles.length) {
+                stdout += "No JS/TS files found to syntax-check.\n";
+              }
             } else if (preset === "npm-test") {
-              if (!fs.existsSync("package.json")) {
-                stdout = "No package.json present; skipped npm test.\n";
+              if (!pkg || !pkg.scripts?.test) {
+                stdout = "No npm test script present; skipped npm test.\n";
               } else {
-                if (fs.existsSync("package-lock.json")) runCmd("npm", ["ci"]);
-                else runCmd("npm", ["install"]);
-                exitCode = runCmd("npm", ["test"]);
+                const ic = installDeps();
+                exitCode = ic !== 0 ? ic : runCmd("npm", ["test"]);
               }
             } else if (preset === "npm-build") {
-              if (!fs.existsSync("package.json")) {
-                stdout = "No package.json present; skipped npm build.\n";
+              if (!pkg || !pkg.scripts?.build) {
+                stdout = "No npm build script present; skipped npm build.\n";
               } else {
-                if (fs.existsSync("package-lock.json")) runCmd("npm", ["ci"]);
-                else runCmd("npm", ["install"]);
-                exitCode = runCmd("npm", ["run", "build"]);
+                const ic = installDeps();
+                exitCode = ic !== 0 ? ic : runCmd("npm", ["run", "build"]);
               }
             } else {
               stderr = `Unknown preset: ${preset}\n`;

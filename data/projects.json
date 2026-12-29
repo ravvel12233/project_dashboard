@@ -3,7 +3,7 @@
   "githubUsername": "ravvel12233",
   "hubRepo": "project_dashboard",
   "defaultBranch": "main",
-  "updatedAt": 1798358404651,
+  "updatedAt": 1798574400000,
   "projects": [
     {
       "id": "project_dashboard",
@@ -31,25 +31,158 @@
       "pinned": true,
       "category": "work",
       "language": "TypeScript",
-      "liveUrl": "https://tapdeck.tapdeck-os.workers.dev",
-      "notes": "Personal Life OS (Expo SDK 58). Untouched code — pulls work notes via Supabase 'Project Dashboard' Space.",
+      "liveUrl": "",
+      "notes": "Personal Life OS (Expo SDK 58). Protected read-only repo — pulls work notes via Supabase 'Project Dashboard' Space.",
       "tags": [
         "expo",
-        "react-native"
+        "react-native",
+        "protected"
+      ]
+    },
+    {
+      "id": "Life_DashBoard",
+      "name": "Life_DashBoard",
+      "title": "TapDeck Web (Life Dashboard)",
+      "repo": "ravvel12233/Life_DashBoard",
+      "status": "active",
+      "pinned": true,
+      "category": "work",
+      "language": "TypeScript",
+      "liveUrl": "https://tapdeck.tapdeck-os.workers.dev",
+      "notes": "TapDeck web/desktop companion deployed on Cloudflare Workers with Supabase sync.",
+      "tags": [
+        "cloudflare-workers",
+        "react",
+        "supabase"
       ]
     },
     {
       "id": "ai-conversations-UI",
       "name": "ai-conversations-UI",
-      "title": "ai-conversations-UI",
+      "title": "AI Conversations UI",
       "repo": "ravvel12233/ai-conversations-UI",
       "status": "active",
       "pinned": true,
       "category": "work",
-      "language": "",
+      "language": "JavaScript",
       "liveUrl": "",
-      "notes": "",
-      "tags": []
+      "notes": "Private GitHub hub storing all synced Antigravity conversations, global skills, rules, and artifacts.",
+      "tags": [
+        "ai-chats",
+        "skills",
+        "rules"
+      ]
+    },
+    {
+      "id": "steam_kanban",
+      "name": "steam_kanban",
+      "title": "Steam Kanban",
+      "repo": "ravvel12233/steam_kanban",
+      "status": "active",
+      "pinned": false,
+      "category": "work",
+      "language": "TypeScript",
+      "liveUrl": "",
+      "notes": "Multi-collection Kanban board for organizing owned Steam games and syncing collections.",
+      "tags": [
+        "react",
+        "express",
+        "steam"
+      ]
+    },
+    {
+      "id": "copy_website_chroome",
+      "name": "copy_website_chroome",
+      "title": "Copy Website Chrome",
+      "repo": "ravvel12233/copy_website_chroome",
+      "status": "hold",
+      "pinned": false,
+      "category": "work",
+      "language": "JavaScript",
+      "liveUrl": "",
+      "notes": "Node.js website mirroring & offline archival scripts.",
+      "tags": [
+        "scripts",
+        "scraper"
+      ]
+    },
+    {
+      "id": "gemini_chat_history",
+      "name": "gemini_chat_history",
+      "title": "Gemini Chat History",
+      "repo": "ravvel12233/gemini_chat_history",
+      "status": "active",
+      "pinned": false,
+      "category": "work",
+      "language": "Markdown",
+      "liveUrl": "",
+      "notes": "Structured Markdown summaries extracted from Gemini Takeout history.",
+      "tags": [
+        "summaries",
+        "notes"
+      ]
+    },
+    {
+      "id": "improving_ai_skills_workflow",
+      "name": "improving_ai_skills_workflow",
+      "title": "Improving AI Skills Workflow",
+      "repo": "ravvel12233/improving_ai_skills_workflow",
+      "status": "active",
+      "pinned": false,
+      "category": "work",
+      "language": "Markdown",
+      "liveUrl": "",
+      "notes": "Workspace for researching, creating, and optimizing custom Antigravity skills.",
+      "tags": [
+        "skills",
+        "ai-workflow"
+      ]
+    },
+    {
+      "id": "phone_simulator_website",
+      "name": "phone_simulator_website",
+      "title": "Phone Simulator Website",
+      "repo": "ravvel12233/phone_simulator_website",
+      "status": "hold",
+      "pinned": false,
+      "category": "work",
+      "language": "Markdown",
+      "liveUrl": "",
+      "notes": "Mobile phone simulator & review workspace.",
+      "tags": [
+        "mobile",
+        "ui"
+      ]
+    },
+    {
+      "id": "self_growth",
+      "name": "self_growth",
+      "title": "Self Growth",
+      "repo": "ravvel12233/self_growth",
+      "status": "active",
+      "pinned": false,
+      "category": "work",
+      "language": "Markdown",
+      "liveUrl": "",
+      "notes": "Personal growth notes & reflection workspace linked with AI Conversations.",
+      "tags": [
+        "reflection"
+      ]
+    },
+    {
+      "id": "other",
+      "name": "other",
+      "title": "Other / General",
+      "repo": "ravvel12233/other",
+      "status": "hold",
+      "pinned": false,
+      "category": "work",
+      "language": "Markdown",
+      "liveUrl": "",
+      "notes": "General workspace repository linked with AI Conversations.",
+      "tags": [
+        "general"
+      ]
     }
   ]
 }

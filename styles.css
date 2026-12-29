@@ -3425,10 +3425,12 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 10px 0 8px;
+  padding: 12px 0 8px;
+  margin-top: 6px;
   margin-bottom: -8px;
   background: var(--bg-floating);
   border-top: 1px solid var(--border-hairline);
+  box-shadow: 0 -10px 18px -8px var(--bg-floating);
   flex-wrap: wrap;
   z-index: 2;
 }
@@ -3842,6 +3844,9 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   .quick-add-row .glass-input { min-width: 100%; }
   .form-grid { grid-template-columns: minmax(0, 1fr); }
   .ctx-section-grid { grid-template-columns: minmax(0, 1fr); }
+  .qc-kbd { display: none; }
+  .modal-footer { gap: 6px; }
+  .modal-footer .btn-sm { padding: 6px 10px; font-size: 12px; }
 
   /* Native Mobile Full-Height Drill-In AI Conversations (List <-> Chat <-> Artifacts) */
   .mobile-chat-only { display: inline-flex; }

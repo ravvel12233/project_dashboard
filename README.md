@@ -20,8 +20,8 @@
    ```
 2. On GitHub → **Settings → Pages** → Source: **Deploy from a branch** → Branch: **`main` / `(root)`** → **Save**.
 3. Open `https://ravvel12233.github.io/project_dashboard/` on desktop and phone (**Share → Add to Home Screen** on iOS / **Install App** on Android).
-4. **Enable Live Phone/Desktop Commits & Private Repos (Optional, Zero Backend):**
-   - Create a GitHub Fine-Grained PAT with **Contents: Read & Write** on `project_dashboard` (and **Metadata: Read-only** on all repos you want listed).
+4. **Enable Live Phone/Desktop Commits, Private Repos & Cloud CI (Zero Backend):**
+   - Create a GitHub Fine-Grained PAT scoped to **All repositories** with **Contents: Read & Write**, **Pull requests: Read & Write**, **Actions: Read & Write**, and **Administration: Read & Write** (needed only if creating new GitHub repos from the dashboard).
    - Open **Settings → GitHub Sync** inside the dashboard and paste your PAT (stored strictly on your device in `localStorage` or tab-only `sessionStorage`).
 
 ---

@@ -909,6 +909,12 @@ function renderDeployPopoverContent() {
               .join('<span style="color:var(--text-muted);">→</span>')}</div>`
           : '';
 
+      const wfLabel = info?.workflowName || info?.environment || (t.isSelf ? 'GitHub Pages' : 'GitHub');
+      const commitMatchesWf =
+        info?.commitTitle &&
+        info?.workflowName &&
+        info.commitTitle.trim().toLowerCase() === info.workflowName.trim().toLowerCase();
+      const footLabel = commitMatchesWf ? info?.environment || (t.isSelf ? 'GitHub Pages' : 'GitHub Actions') : wfLabel;
       const commitHtml =
         info && (info.headSha || info.commitTitle)
           ? `<div class="deploy-pop-commit">${info.headSha ? `<code>${escapeHtml(info.headSha)}</code>` : ''}${escapeHtml(info.commitTitle || info.workflowName || '')}</div>`
@@ -938,7 +944,7 @@ function renderDeployPopoverContent() {
           ${stagesHtml}
           ${commitHtml}
           <div class="deploy-pop-row-foot">
-            <span>${escapeHtml(info?.workflowName || info?.environment || (t.isSelf ? 'GitHub Pages' : 'GitHub'))}</span>
+            <span>${escapeHtml(footLabel)}</span>
             <span class="deploy-pop-row-actions">${actions.join('')}</span>
           </div>
         </div>`;
@@ -1593,6 +1599,12 @@ function normalizeAiConvEntry(conv) {
     antigravityId: conv.antigravityId || '',
     branch: conv.branch || '',
     prUrl: conv.prUrl || '',
+    compactedSummary: conv.compactedSummary || '',
+    compactedUpToTurnId: conv.compactedUpToTurnId || '',
+    totalCostUsd: Number(conv.totalCostUsd) || 0,
+    lastPromptTokens: Number(conv.lastPromptTokens) || 0,
+    sourceLogMtimeMs: Number.isFinite(Number(conv.sourceLogMtimeMs)) ? Number(conv.sourceLogMtimeMs) : undefined,
+    sourceLogSize: Number.isFinite(Number(conv.sourceLogSize)) ? Number(conv.sourceLogSize) : undefined,
     turnCount: Number(conv.turnCount || 0),
     summary: conv.summary || '',
     created: conv.created || conv.updated || new Date().toISOString(),
@@ -1607,6 +1619,34 @@ function normalizeAiConvEntry(conv) {
     scratch: Array.isArray(conv.scratch) ? conv.scratch : [],
     repoSource: 'ai-repo',
   };
+}
+
+function buildAiMetaPayload(conv, turnCount, updatedIso) {
+  const payload = {
+    id: conv.id,
+    title: conv.title,
+    project: conv.project,
+    repo: conv.repo || '',
+    status: conv.status || 'active',
+    model: conv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash',
+    tags: Array.isArray(conv.tags) ? conv.tags : [],
+    pinned: Boolean(conv.pinned),
+    archived: Boolean(conv.archived),
+    antigravityId: conv.antigravityId || '',
+    branch: conv.branch || '',
+    prUrl: conv.prUrl || '',
+    compactedSummary: conv.compactedSummary || '',
+    compactedUpToTurnId: conv.compactedUpToTurnId || '',
+    totalCostUsd: Number(conv.totalCostUsd) || 0,
+    lastPromptTokens: Number(conv.lastPromptTokens) || 0,
+    turnCount: Number(turnCount ?? conv.turnCount ?? 0),
+    summary: conv.summary || '',
+    created: conv.created || updatedIso,
+    updated: updatedIso,
+  };
+  if (Number.isFinite(Number(conv.sourceLogMtimeMs))) payload.sourceLogMtimeMs = Number(conv.sourceLogMtimeMs);
+  if (Number.isFinite(Number(conv.sourceLogSize))) payload.sourceLogSize = Number(conv.sourceLogSize);
+  return payload;
 }
 
 function buildAiRepoIndexPayload() {
@@ -2111,22 +2151,7 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
     const jsonlStr = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
     const mdStr =
       turns.length > 0 ? renderTurnsToMarkdownMirror(updatedConv, turns) : `# ${updatedConv.title}\n\n${markdownBody || ''}\n`;
-    const metaPayload = {
-      id: updatedConv.id,
-      title: updatedConv.title,
-      project: updatedConv.project,
-      repo: updatedConv.repo,
-      status: updatedConv.status,
-      model: updatedConv.model,
-      tags: updatedConv.tags,
-      pinned: updatedConv.pinned,
-      archived: updatedConv.archived,
-      antigravityId: updatedConv.antigravityId,
-      turnCount: turns.length,
-      summary: updatedConv.summary,
-      created: updatedConv.created,
-      updated: updatedConv.updated,
-    };
+    const metaPayload = buildAiMetaPayload(updatedConv, turns.length, updatedConv.updated);
 
     state.aiRepo.loadedTranscripts[updatedConv.id] = { turns, markdown: mdStr, meta: updatedConv };
     state.chatBodies[updatedConv.path] = { raw: mdStr, meta: updatedConv, body: mdStr };
@@ -2241,22 +2266,7 @@ async function appendAiConversationTurn(conv, text, role = 'user') {
 
   const cfg = getAiRepoConfig();
   if (cfg.token && conv.repoSource === 'ai-repo') {
-    const metaPayload = {
-      id: conv.id,
-      title: conv.title,
-      project: conv.project,
-      repo: conv.repo,
-      status: conv.status,
-      model: conv.model,
-      tags: conv.tags || [],
-      pinned: Boolean(conv.pinned),
-      archived: Boolean(conv.archived),
-      antigravityId: conv.antigravityId || '',
-      turnCount: nextTurns.length,
-      summary: conv.summary || '',
-      created: conv.created || nowIso,
-      updated: nowIso,
-    };
+    const metaPayload = buildAiMetaPayload(conv, nextTurns.length, nowIso);
     try {
       await commitMultipleFiles({
         owner: cfg.owner,
@@ -5503,28 +5513,7 @@ async function persistAiConversationState(conv, commitMessage, extraFiles = []) 
     return false;
   }
 
-  const metaPayload = {
-    id: conv.id,
-    title: conv.title,
-    project: conv.project,
-    repo: conv.repo,
-    status: conv.status,
-    model: conv.model,
-    tags: conv.tags || [],
-    pinned: Boolean(conv.pinned),
-    archived: Boolean(conv.archived),
-    antigravityId: conv.antigravityId || '',
-    branch: conv.branch || '',
-    prUrl: conv.prUrl || '',
-    compactedSummary: conv.compactedSummary || '',
-    compactedUpToTurnId: conv.compactedUpToTurnId || '',
-    totalCostUsd: Number(conv.totalCostUsd) || 0,
-    lastPromptTokens: Number(conv.lastPromptTokens) || 0,
-    turnCount: turns.length,
-    summary: conv.summary || '',
-    created: conv.created || nowIso,
-    updated: nowIso,
-  };
+  const metaPayload = buildAiMetaPayload(conv, turns.length, nowIso);
 
   await commitMultipleFiles({
     owner: cfg.owner,
@@ -7492,7 +7481,13 @@ function renderRightChatsPanel() {
           </div>
         </button>`
           )
-          .join('') || '<div class="empty-state">No chats match.</div>'
+          .join('') ||
+        (!state.settings.token
+          ? `<div class="empty-state" style="padding:14px 10px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center;">
+               <span>Connect your GitHub PAT to load private AI conversations from <code>${escapeHtml(getAiRepoConfig().repo)}</code>.</span>
+               <button type="button" class="btn btn-primary btn-xs" id="rpConnectPatBtn">Open GitHub Settings</button>
+             </div>`
+          : '<div class="empty-state">No chats match.</div>')
       }
     </div>
     ${
@@ -7524,6 +7519,7 @@ function renderRightChatsPanel() {
     });
   });
 
+  bodyEl.querySelector('#rpConnectPatBtn')?.addEventListener('click', () => openSettingsModal('github'));
   bodyEl.querySelector('#rpOpenFullBtn')?.addEventListener('click', () => setView('chats'));
   bodyEl.querySelector('#rpDeleteChatBtn')?.addEventListener('click', () => {
     if (selected) deleteChatEntry(selected);
@@ -8690,7 +8686,7 @@ function renderTapDeckPullSelector(card, snap, selectedSpaceId, includeAllInbox)
         <select class="glass-select" id="tdImportMode">
           <option value="task">Work Task (data/tasks.json)</option>
           <option value="idea">Work Idea (data/tasks.json)</option>
-          <option value="chat">Markdown Note / Chat (data/chats/)</option>
+          <option value="chat">AI Conversation (ai-conversations-UI)</option>
         </select>
       </div>
       <div class="form-field" style="justify-content:flex-end;">
@@ -8921,7 +8917,7 @@ function openSettingsModal(initialTab = 'github') {
           </div>
           <div class="modal-footer full" style="grid-column:1/-1;">
             <button type="button" class="btn btn-sm" id="testGhBtn" style="margin-right:auto;">Test Connection</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="clearDraftsBtn">Clear Local Drafts</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="clearDraftsBtn">Clear Drafts</button>
             <button type="submit" class="btn btn-primary btn-sm">Save &amp; Sync</button>
           </div>
         </form>
@@ -8952,7 +8948,7 @@ function openSettingsModal(initialTab = 'github') {
           </div>
           <div class="form-field full">
             <label>OpenRouter API Key (Gemini + Claude + GPT from one key · device-only)</label>
-            <input type="password" class="glass-input" name="openRouterKey" value="${escapeHtml(s.openRouterKey || '')}" placeholder="sk-or-v1-... (ready for Phase 3 live web chat)" />
+            <input type="password" class="glass-input" name="openRouterKey" value="${escapeHtml(s.openRouterKey || '')}" placeholder="sk-or-v1-... (enables direct browser AI chats across Gemini, Claude & GPT)" />
             <p class="form-hint">Saved strictly on this device alongside your GitHub PAT — never committed to GitHub.</p>
           </div>
           <div class="form-field full">
@@ -9024,7 +9020,7 @@ function openSettingsModal(initialTab = 'github') {
           <div class="form-field full">
             <label>Default GitHub Actions Workflow File</label>
             <input type="text" class="glass-input" name="defaultWorkflowFile" value="${escapeHtml(
-              s.defaultWorkflowFile || 'sync-chats-index.yml'
+              s.defaultWorkflowFile || 'rebuild-index.yml'
             )}" />
           </div>
           <div class="form-field full">

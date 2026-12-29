@@ -22,7 +22,7 @@ This guide covers **Step 5** (1-hour auto-expiring GitHub App sessions so Antigr
    {
      "appId": "YOUR_APP_ID",
      "installationId": "YOUR_INSTALLATION_ID",
-     "privateKeyPath": "C:\\Users\\רווה\\.secrets\\gh-hub-app\\private-key.pem",
+     "privateKeyPath": "C:\\Users\\<YOUR_USER>\\.secrets\\gh-hub-app\\private-key.pem",
      "repoOwner": "ravvel12233",
      "repoName": "project_dashboard"
    }
@@ -41,11 +41,8 @@ Even if you forget to run `end-gh-session.ps1`, GitHub automatically invalidates
 
 ---
 
-## 2. Auto-Uploading AI Conversations & Plan Execution (Step 6)
+## 2. Auto-Uploading AI Conversations & Plan Execution
 
-- **Automatic Indexing on GitHub:** Any `.md` file pushed or uploaded into `data/chats/` triggers `.github/workflows/sync-chats-index.yml`, which parses YAML frontmatter and updates `data/chats/index.json` automatically.
-- **Local Batch Sync:** Run `.\scripts\sync-ai-chats.ps1 -SourceDir "C:\path\to\exported-chats" -DefaultProject "project_dashboard"` to wrap raw Markdown chats in YAML frontmatter and rebuild `data/chats/index.json`.
-- **Plan Execution from Project Dashboard:** Inside **AI Conversations**, every conversation has 3 execution actions:
-  1. **Copy Antigravity Prompt** — bundles repo context, linked open tasks, and plan steps into a ready-to-paste prompt.
-  2. **Run GitHub Workflow** — dispatches `sync-chats-index.yml` (or any custom workflow configured in Settings → Automation) via GitHub REST `workflow_dispatch`.
-  3. **Send to Local Runner** — POSTs `{ chat, prompt }` JSON to your optional local webhook (e.g., a small Antigravity Python SDK listener at `http://127.0.0.1:4100/execute`).
+- **Central AI Conversations Repo (`ravvel12233/ai-conversations-UI`):** All synced Antigravity conversations, global skills, global rules, and per-chat artifacts live in `ai-conversations-UI`. Any push to `projects/**` or `_global/**` triggers `.github/workflows/rebuild-index.yml`, which automatically updates root `index.json`.
+- **Incremental Local Antigravity Sync:** Inside `ai-conversations-UI`, run `node scripts/sync-all-antigravity-chats.mjs --dry-run` to preview new/updated chats, and `node scripts/sync-all-antigravity-chats.mjs` to incrementally export only changed conversations.
+- **Plan Execution & Cloud CI from Project Dashboard:** Inside **AI Conversations**, you can chat live via OpenRouter, edit code onto `ai/<slug>` preview branches, run sandboxed GitHub Actions CI (`ai-ci-runner.yml` / `verify-ui.yml`), inspect diffs, and merge PRs with 1 tap — or copy an Antigravity prompt / dispatch a custom workflow from Settings → Automation.

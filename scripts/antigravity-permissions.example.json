@@ -1,8 +1,8 @@
 {
   "permissions": {
     "deny": [
-      "read_file(/Users/רווה/.secrets)",
-      "write_file(/Users/רווה/.secrets)"
+      "read_file(/Users/<YOUR_USER>/.secrets)",
+      "write_file(/Users/<YOUR_USER>/.secrets)"
     ],
     "ask": [
       "command(regex:.*git\\s+push.*)",

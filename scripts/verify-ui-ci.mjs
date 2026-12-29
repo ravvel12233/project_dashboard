@@ -79,17 +79,23 @@ try {
 
   await dPage.goto('http://127.0.0.1:4173/', { waitUntil: 'networkidle' });
   await dPage.waitForTimeout(900);
-  const dOverflow = await dPage.evaluate(
-    () => document.documentElement.scrollWidth > window.innerWidth + 1
-  );
-  report.checks.desktopOverflow = !dOverflow;
+  const checkOverflow = (page) =>
+    page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+
+  const dViews = {};
+  dViews.home = !(await checkOverflow(dPage));
   await dPage.screenshot({ path: path.join(outDir, 'desktop-verify.png') });
 
-  // Click through Tasks & AI Conversations to ensure zero runtime crashes
-  await dPage.click('[data-view="tasks"]');
+  for (const v of ['projects', 'tasks', 'chats']) {
+    await dPage.click(`[data-view="${v}"]`);
+    await dPage.waitForTimeout(350);
+    dViews[v] = !(await checkOverflow(dPage));
+  }
+  await dPage.click('#openSettingsBtn');
   await dPage.waitForTimeout(300);
-  await dPage.click('[data-view="chats"]');
-  await dPage.waitForTimeout(300);
+  dViews.settings = !(await checkOverflow(dPage));
+  report.checks.desktopOverflow = Object.values(dViews).every(Boolean);
+  report.checks.desktopViews = dViews;
   await dCtx.close();
 
   // --- MOBILE 390x844 ---
@@ -111,10 +117,24 @@ try {
       fabClearOfNav: nav && fab ? fab.bottom < nav.top : false,
     };
   });
-  report.checks.mobileOverflow = !mobileGeom.overflow;
+  const mViews = { home: !mobileGeom.overflow };
+  await mPage.screenshot({ path: path.join(outDir, 'mobile-verify.png') });
+
+  for (const v of ['projects', 'tasks', 'chats']) {
+    await mPage.click(`.mobile-bottom-nav [data-view="${v}"]`);
+    await mPage.waitForTimeout(350);
+    mViews[v] = !(await checkOverflow(mPage));
+  }
+  await mPage.click('#mobileMenuBtn');
+  await mPage.waitForTimeout(250);
+  await mPage.click('#openSettingsBtn');
+  await mPage.waitForTimeout(300);
+  mViews.settings = !(await checkOverflow(mPage));
+
+  report.checks.mobileOverflow = Object.values(mViews).every(Boolean);
+  report.checks.mobileViews = mViews;
   report.checks.mobileNavFlush = mobileGeom.navFlushBottom;
   report.checks.mobileFabClear = mobileGeom.fabClearOfNav;
-  await mPage.screenshot({ path: path.join(outDir, 'mobile-verify.png') });
   await mCtx.close();
 
   await browser.close();
