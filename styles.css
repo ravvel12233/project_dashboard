@@ -1377,6 +1377,34 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   color: var(--text-muted);
   margin-top: 2px;
 }
+.project-subrepos {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: -2px;
+}
+.project-subrepo-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-subtle);
+  text-decoration: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.project-subrepo-chip:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-primary);
+  border-color: var(--border-strong, rgba(255, 255, 255, 0.22));
+}
 .project-desc {
   margin: 0;
   font-size: 12.5px;

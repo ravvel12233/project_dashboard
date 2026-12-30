@@ -1509,7 +1509,9 @@ function getMergedProjects() {
     if (k2) overrides.set(k2, p);
   }
 
-  let list = (state.liveRepos || []).map((r) => {
+  let list = (state.liveRepos || [])
+    .filter((r) => !r.archived)
+    .map((r) => {
     const ov = overrides.get(r.name.toLowerCase()) || overrides.get(String(r.fullName || '').toLowerCase()) || null;
     const manualStatus = ov?.status && ov.status !== 'auto' ? normalizeProjectStatus(ov.status) : '';
     const autoStatus = deriveTaskBasedProjectStatus(r.name) || (r.archived ? 'closed' : 'active');
@@ -1519,6 +1521,8 @@ function getMergedProjects() {
       name: r.name,
       title: ov?.title || r.name,
       repo: r.fullName,
+      parentProject: ov?.parentProject || '',
+      subProjects: [],
       htmlUrl: r.htmlUrl,
       liveUrl: ov?.liveUrl || r.homepage || '',
       language: r.language || ov?.language || '',
@@ -1553,6 +1557,8 @@ function getMergedProjects() {
         name: ov.name || id,
         title: ov.title || ov.name || id,
         repo: repoSlug,
+        parentProject: ov.parentProject || '',
+        subProjects: [],
         htmlUrl: `https://github.com/${repoSlug}`,
         liveUrl: ov.liveUrl || '',
         language: ov.language || '',
@@ -1569,6 +1575,27 @@ function getMergedProjects() {
         isLiveGitHub: false,
       });
     }
+  }
+
+  // Group child sub-repos (e.g. ai-conversations-UI -> project_dashboard) under their parent project card
+  const byParentKey = new Map();
+  for (const item of list) {
+    byParentKey.set(String(item.id || '').toLowerCase(), item);
+    if (item.name) byParentKey.set(String(item.name).toLowerCase(), item);
+    if (item.repo) byParentKey.set(String(item.repo).toLowerCase(), item);
+  }
+  const nestedChildren = new Set();
+  for (const item of list) {
+    const parentKey = String(item.parentProject || '').trim().toLowerCase();
+    if (!parentKey) continue;
+    const parent = byParentKey.get(parentKey);
+    if (parent && parent !== item) {
+      parent.subProjects.push(item);
+      nestedChildren.add(item);
+    }
+  }
+  if (nestedChildren.size > 0) {
+    list = list.filter((item) => !nestedChildren.has(item));
   }
 
   list.sort((a, b) => {
@@ -3266,6 +3293,20 @@ function renderProjectCardHtml(p, compact = false) {
         </button>
       </div>
       <p class="project-desc">${escapeHtml(p.notes || 'No project notes yet.')}</p>
+      ${
+        !compact && p.subProjects?.length
+          ? `<div class="project-subrepos" aria-label="Nested repositories">${p.subProjects
+              .map(
+                (sp) =>
+                  `<a class="project-subrepo-chip" href="${escapeHtml(
+                    sp.htmlUrl || `https://github.com/${sp.repo}`
+                  )}" target="_blank" rel="noopener" title="${escapeHtml(
+                    `${sp.title} (${sp.repo}${sp.private ? ', private' : ''})`
+                  )}">↳ ${escapeHtml(sp.title)}${sp.private ? ' · private' : ''} ↗</a>`
+              )
+              .join('')}</div>`
+          : ''
+      }
       <div class="project-deploy-slot" data-deploy-repo="${escapeHtml(String(p.repo || '').toLowerCase())}" data-deploy-live="${escapeHtml(p.liveUrl || '')}">${renderProjectDeployBadgeHtml(p.repo, p.liveUrl)}</div>
       <div class="project-quick-nav" role="group" aria-label="Open ${escapeHtml(p.title)} in">
         <button type="button" class="project-nav-btn" data-open-project-tasks="${escapeHtml(p.id)}" title="View Tasks for ${escapeHtml(p.title)}">
@@ -3300,7 +3341,8 @@ function getFilteredProjectsList(allProjects) {
     const resolved = getProjectStatusMeta(p.id).key;
     if (st !== 'all' && resolved !== st) return false;
     if (q) {
-      const hay = `${p.title} ${p.name} ${p.repo} ${p.notes} ${(p.tags || []).join(' ')} ${p.language}`.toLowerCase();
+      const subText = (p.subProjects || []).map((sp) => `${sp.title} ${sp.name} ${sp.repo}`).join(' ');
+      const hay = `${p.title} ${p.name} ${p.repo} ${p.notes} ${(p.tags || []).join(' ')} ${p.language} ${subText}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -3527,6 +3569,7 @@ function upsertProjectEntry(projectObj) {
     liveUrl: projectObj.liveUrl || '',
     notes: projectObj.notes || '',
     tags: Array.isArray(projectObj.tags) ? projectObj.tags : [],
+    ...(projectObj.parentProject ? { parentProject: String(projectObj.parentProject).trim() } : {}),
     ...(projectObj.protected !== undefined ? { protected: Boolean(projectObj.protected) } : {}),
     ...(projectObj.syncGlobalRules !== undefined ? { syncGlobalRules: Boolean(projectObj.syncGlobalRules) } : {}),
   };
