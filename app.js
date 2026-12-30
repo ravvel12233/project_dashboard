@@ -1429,11 +1429,18 @@ function deriveTaskBasedProjectStatus(projectId) {
   return 'active';
 }
 
+function normalizeAiProjectId(raw) {
+  const v = String(raw || '').trim();
+  if (!v || v === '_general' || v.toLowerCase() === 'general') return 'other';
+  return v;
+}
+
 function resolveProjectRepoKey(idOrRepo, explicitRepo = '') {
   const cleanExp = String(explicitRepo || '').trim().toLowerCase();
   if (cleanExp && cleanExp.includes('/')) return cleanExp;
-  const key = String(idOrRepo || '').trim().toLowerCase();
-  if (!key || key === '_general' || key === 'general' || key === 'unassigned') return key;
+  const rawKey = String(idOrRepo || '').trim().toLowerCase();
+  const key = rawKey === '_general' || rawKey === 'general' ? 'other' : rawKey;
+  if (!key || key === 'unassigned') return key;
   if (key.includes('/')) return key;
   const aiP = (state.aiRepo?.projects || []).find(
     (p) => String(p.id || '').toLowerCase() === key || String(p.repo || '').toLowerCase().endsWith('/' + key)
@@ -1466,8 +1473,9 @@ function doesProjectMatch(projA, projB, repoA = '', repoB = '') {
 }
 
 function resolveCanonicalProjectId(projectId, repoHint = '') {
-  const clean = String(projectId || '').trim();
-  if (!clean || clean === '_general' || clean.toLowerCase() === 'general') return '';
+  const raw = String(projectId || '').trim();
+  if (!raw) return '';
+  const clean = raw === '_general' || raw.toLowerCase() === 'general' ? 'other' : raw;
   const merged = getMergedProjects();
   const liveHit = merged.find((p) => doesProjectMatch(p.id, clean, p.repo, repoHint));
   if (liveHit?.id) return liveHit.id;
@@ -1746,11 +1754,12 @@ function isRepoProtected(repoNameOrSlug) {
 }
 
 function normalizeAiConvEntry(conv) {
+  const normProj = normalizeAiProjectId(conv.project);
   return {
     id: conv.id,
     slug: conv.slug || slugify(conv.title || conv.id),
     title: conv.title || conv.slug || 'Untitled Conversation',
-    project: conv.project || '_general',
+    project: normProj,
     repo: conv.repo || '',
     status: conv.status || 'active',
     model: conv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash',
@@ -1771,7 +1780,7 @@ function normalizeAiConvEntry(conv) {
     summary: conv.summary || '',
     created: conv.created || conv.updated || new Date().toISOString(),
     updated: conv.updated || conv.created || todayKey(),
-    folderPath: conv.folderPath || `projects/${conv.project || '_general'}/conversations/${conv.slug || conv.id}`,
+    folderPath: conv.folderPath || `projects/${normProj}/conversations/${conv.slug || conv.id}`,
     metaPath: conv.metaPath || '',
     transcriptPath: conv.transcriptPath || '',
     markdownPath: conv.markdownPath || '',
@@ -1975,17 +1984,14 @@ function renderTurnsToMarkdownMirror(conv, turns) {
 }
 
 function matchesAiChatProject(chat, projId, projRepo = '') {
-  const raw = String(chat?.project || '_general').trim() || '_general';
-  if (projId === '_general') {
-    return raw === '_general' || raw.toLowerCase() === 'general';
-  }
-  if (raw === '_general' || raw.toLowerCase() === 'general') return false;
-  return doesProjectMatch(raw, projId, chat?.repo || '', projRepo || '');
+  const raw = normalizeAiProjectId(chat?.project);
+  const target = normalizeAiProjectId(projId);
+  return doesProjectMatch(raw, target, chat?.repo || '', projRepo || '');
 }
 
 function getAiProjectDisplayLabel(proj) {
   if (!proj) return 'All Projects';
-  if (proj.id === '_general') return 'General';
+  if (proj.id === 'other' || proj.id === '_general') return proj.title || 'Other / General';
   return proj.title || proj.name || proj.id;
 }
 
@@ -2062,20 +2068,19 @@ function getAiProjectsGrouped() {
     }
   }
 
-  // Guarantee every project referenced by any existing conversation (e.g. tapdeck, _general, custom slugs) appears in the filter
+  // Guarantee every project referenced by any existing conversation (e.g. tapdeck, other, custom slugs) appears in the filter
   for (const c of allChats) {
-    const rawProj = String(c.project || '_general').trim() || '_general';
-    const isGen = rawProj === '_general' || rawProj.toLowerCase() === 'general';
-    const canonId = isGen ? '_general' : rawProj;
+    const canonId = normalizeAiProjectId(c.project);
+    const isOther = canonId.toLowerCase() === 'other';
     const key = canonId.toLowerCase();
     const existing = Array.from(aiProjMap.values()).find((ex) => matchesAiChatProject(c, ex.id, ex.repo));
     if (!existing && !aiProjMap.has(key)) {
       const stats = getChatStats(canonId, c.repo || '');
       aiProjMap.set(key, {
         id: canonId,
-        name: isGen ? 'General' : canonId,
-        title: isGen ? 'General' : canonId,
-        repo: c.repo || '',
+        name: isOther ? 'other' : canonId,
+        title: isOther ? 'Other / General' : canonId,
+        repo: c.repo || (isOther ? `${state.settings.owner || 'ravvel12233'}/other` : ''),
         protected: isRepoProtected(canonId) || isRepoProtected(c.repo),
         defaultModel: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
         notes: '',
@@ -2091,10 +2096,10 @@ function getAiProjectsGrouped() {
 
   const allRaw = Array.from(aiProjMap.values());
   const active = allRaw
-    .filter((p) => p.conversationCount > 0 || (p.materials && p.materials.length > 0 && p.id !== '_general'))
+    .filter((p) => p.conversationCount > 0 || (p.materials && p.materials.length > 0))
     .sort((a, b) => {
-      if (a.id === '_general') return 1;
-      if (b.id === '_general') return -1;
+      if (a.id === 'other') return 1;
+      if (b.id === 'other') return -1;
       return (
         String(b.lastUpdated || '').localeCompare(String(a.lastUpdated || '')) ||
         b.conversationCount - a.conversationCount ||
@@ -2106,8 +2111,8 @@ function getAiProjectsGrouped() {
   const other = allRaw
     .filter((p) => !activeSet.has(p.id.toLowerCase()))
     .sort((a, b) => {
-      if (a.id === '_general') return 1;
-      if (b.id === '_general') return -1;
+      if (a.id === 'other') return 1;
+      if (b.id === 'other') return -1;
       return getAiProjectDisplayLabel(a).localeCompare(getAiProjectDisplayLabel(b));
     });
 
@@ -2413,7 +2418,7 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
 
   if (useAiRepo) {
     const nowIso = new Date().toISOString();
-    const rawProjId = entry.project && entry.project !== 'general' ? entry.project : '_general';
+    const rawProjId = normalizeAiProjectId(entry.project);
     const existingAiProj = (state.aiRepo.projects || []).find((p) =>
       doesProjectMatch(p.id, rawProjId, p.repo, entry.repo)
     );
@@ -2446,9 +2451,7 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
     }
 
     const resolvedRepo =
-      projId === '_general'
-        ? ''
-        : existingAiProj?.repo || linkedProj?.repo || `${cfg.owner}/${projId}`;
+      existingAiProj?.repo || linkedProj?.repo || `${cfg.owner}/${projId}`;
     const updatedConv = normalizeAiConvEntry({
       ...(existingLoaded?.meta || {}),
       ...entry,
@@ -5743,7 +5746,7 @@ function buildExecutionPromptForChat(chat, body) {
 
   return [
     `# Execute Plan / AI Conversation: ${chat.title}`,
-    proj ? `- **Project / Repo:** ${proj.repo} (${proj.htmlUrl || 'local'})` : `- **Project:** ${chat.project || '_general'}`,
+    proj ? `- **Project / Repo:** ${proj.repo} (${proj.htmlUrl || 'local'})` : `- **Project:** ${normalizeAiProjectId(chat.project)}`,
     `- **Status:** ${chat.status || 'active'} · **Model:** ${chat.model || 'google/gemini-2.5-flash'} · **Updated:** ${String(chat.updated || todayKey()).slice(0, 10)}`,
     openTasks.length ? `\n## Linked Open Work Tasks\n${openTasks.map((t) => `- [ ] [${t.priority}] ${t.title}`).join('\n')}` : '',
     `\n## Conversation / Plan Content\n${body || ''}`,
@@ -5785,13 +5788,14 @@ function getBoundRepoOwnerAndName(conv) {
     const matched = getMergedProjects().find((p) => String(p.repo || '').toLowerCase() === slug.toLowerCase());
     return { owner, repo, branch: matched?.defaultBranch || 'main' };
   }
-  if (conv.project && conv.project !== '_general') {
-    const matched = getMergedProjects().find((p) => p.id.toLowerCase() === String(conv.project).toLowerCase());
+  const normProj = normalizeAiProjectId(conv.project);
+  if (normProj) {
+    const matched = getMergedProjects().find((p) => p.id.toLowerCase() === normProj.toLowerCase());
     if (matched?.repo?.includes('/')) {
       const [owner, repo] = matched.repo.split('/');
       return { owner, repo, branch: matched.defaultBranch || 'main' };
     }
-    return { owner: state.settings.owner || 'ravvel12233', repo: conv.project, branch: 'main' };
+    return { owner: state.settings.owner || 'ravvel12233', repo: normProj, branch: 'main' };
   }
   return { owner: '', repo: '', branch: 'main' };
 }
@@ -5826,7 +5830,7 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
 
   const sections = [
     `You are an AI engineering assistant inside Project Dashboard — AI Conversations (Antigravity-style workspace).`,
-    `Bound project: "${conv.project || '_general'}"${owner && repo ? ` (GitHub repo: ${owner}/${repo}, base branch: ${branch}${conv.branch ? `, active preview branch: ${conv.branch}` : ''})` : ' (no code repository bound)'}.`,
+    `Bound project: "${normalizeAiProjectId(conv.project)}"${owner && repo ? ` (GitHub repo: ${owner}/${repo}, base branch: ${branch}${conv.branch ? `, active preview branch: ${conv.branch}` : ''})` : ' (no code repository bound)'}.`,
     `Active mode: ${
       planOnly
         ? 'PLAN ONLY (read-only; do NOT attempt code edits — write plans as Markdown artifacts via write_artifact)'
@@ -6160,7 +6164,7 @@ async function promoteArtifactToProjectMaterials(conv, artifact) {
     toast('Could not load artifact content to promote.', 'err');
     return;
   }
-  const projId = conv.project || '_general';
+  const projId = normalizeAiProjectId(conv.project);
   const targetPath = `projects/${projId}/_materials/${artifact.name}`;
   let projObj = (state.aiRepo.projects || []).find((p) => doesProjectMatch(p.id, projId, p.repo, conv.repo));
   let createdProjMeta = false;
@@ -6233,7 +6237,7 @@ function openAddMaterialOrSkillModal(kind, projectId = '') {
   const isSkill = kind === 'skill';
   const card = openModal(`
     <div class="modal-header">
-      <h3>${isSkill ? 'New Global Skill (SKILL.md)' : `New Project Material (${escapeHtml(projectId || '_general')})`}</h3>
+      <h3>${isSkill ? 'New Global Skill (SKILL.md)' : `New Project Material (${escapeHtml(normalizeAiProjectId(projectId))})`}</h3>
       <button type="button" class="icon-btn" data-close-modal>✕</button>
     </div>
     <form id="aiAddMatForm" class="form-grid">
@@ -6305,7 +6309,7 @@ function openAddMaterialOrSkillModal(kind, projectId = '') {
     } else {
       let fname = rawName.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
       if (!fname.toLowerCase().endsWith('.md')) fname += '.md';
-      const projId = projectId || '_general';
+      const projId = normalizeAiProjectId(projectId);
       const path = `projects/${projId}/_materials/${fname}`;
       let projObj = (state.aiRepo.projects || []).find((p) => doesProjectMatch(p.id, projId, p.repo));
       let createdProjMeta = false;
@@ -6314,7 +6318,7 @@ function openAddMaterialOrSkillModal(kind, projectId = '') {
         projObj = {
           id: projId,
           name: projId,
-          repo: projId === '_general' ? '' : `${cfg.owner}/${projId}`,
+          repo: `${cfg.owner}/${projId}`,
           protected: isRepoProtected(projId),
           defaultModel: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
           notes: '',
@@ -6883,7 +6887,7 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
   );
   const protectedLock = isRepoProtected(conv.project) || isRepoProtected(conv.repo);
   const toolCtx = {
-    boundProject: conv.project || '_general',
+    boundProject: normalizeAiProjectId(conv.project),
     boundRepoOwner: boundOwner,
     boundRepoName: boundRepo,
     boundBranch: boundBranch || 'main',
@@ -7197,7 +7201,7 @@ function renderChatsListMarkup({ chats, selectedId, activeProjFilter, groupedPro
       <div class="chat-item-meta">
         ${
           showProjectBadge
-            ? `<span class="badge"><span class="lang-dot" style="background:${getProjectStatusMeta(c.project).color};width:6px;height:6px;"></span>${escapeHtml(c.project || '_general')}</span>`
+            ? `<span class="badge"><span class="lang-dot" style="background:${getProjectStatusMeta(c.project).color};width:6px;height:6px;"></span>${escapeHtml(normalizeAiProjectId(c.project))}</span>`
             : ''
         }
         ${c.branch ? '<span class="badge badge-in_progress">🌿 PR</span>' : ''}
@@ -7215,13 +7219,12 @@ function renderChatsListMarkup({ chats, selectedId, activeProjFilter, groupedPro
   const groupMap = new Map();
   for (const c of chats) {
     const matchedProj = (groupedProjects?.all || []).find((p) => matchesAiChatProject(c, p.id, p.repo)) || null;
-    const rawId = String(c.project || '_general').trim() || '_general';
-    const isGen = !matchedProj && (rawId === '_general' || rawId.toLowerCase() === 'general');
-    const groupId = matchedProj ? matchedProj.id : isGen ? '_general' : rawId;
+    const rawId = normalizeAiProjectId(c.project);
+    const groupId = matchedProj ? matchedProj.id : rawId;
     const groupKey = groupId.toLowerCase();
     if (!groupMap.has(groupKey)) {
-      const label = matchedProj ? getAiProjectDisplayLabel(matchedProj) : groupId === '_general' ? 'General' : groupId;
-      const color = groupId === '_general' ? '#94a3b8' : getProjectStatusMeta(groupId).color;
+      const label = matchedProj ? getAiProjectDisplayLabel(matchedProj) : groupId === 'other' ? 'Other / General' : groupId;
+      const color = groupId === 'other' ? '#94a3b8' : getProjectStatusMeta(groupId).color;
       groupMap.set(groupKey, {
         key: groupKey,
         id: groupId,
@@ -7240,8 +7243,8 @@ function renderChatsListMarkup({ chats, selectedId, activeProjFilter, groupedPro
   }
 
   const groups = Array.from(groupMap.values()).sort((a, b) => {
-    if (a.id === '_general') return 1;
-    if (b.id === '_general') return -1;
+    if (a.id === 'other') return 1;
+    if (b.id === 'other') return -1;
     return (
       String(b.latestUpdated || '').localeCompare(String(a.latestUpdated || '')) ||
       b.items.length - a.items.length ||
@@ -7321,17 +7324,18 @@ function renderFullChatsView(container) {
   const verifyInfo = selected?.branch ? state.aiRepo.branchVerify[selected.id] || null : null;
 
   const activeProjObj = activeProjFilter
-    ? groupedProjects.all.find((p) =>
-        activeProjFilter === '_general'
-          ? p.id === '_general'
-          : doesProjectMatch(activeProjFilter, p.id, '', p.repo)
-      ) || { id: activeProjFilter, name: activeProjFilter, title: activeProjFilter, conversationCount: chats.length }
+    ? groupedProjects.all.find((p) => doesProjectMatch(normalizeAiProjectId(activeProjFilter), p.id, '', p.repo)) || {
+        id: normalizeAiProjectId(activeProjFilter),
+        name: normalizeAiProjectId(activeProjFilter),
+        title: normalizeAiProjectId(activeProjFilter) === 'other' ? 'Other / General' : activeProjFilter,
+        conversationCount: chats.length,
+      }
     : null;
   const activeProjValue = activeProjObj ? activeProjObj.id : '';
   const activeProjLabel = activeProjObj ? getAiProjectDisplayLabel(activeProjObj) : 'All Projects';
   const activeProjCount = activeProjObj ? activeProjObj.conversationCount ?? chats.length : allConvsCount;
   const activeProjColor = activeProjObj
-    ? activeProjObj.id === '_general'
+    ? activeProjObj.id === 'other'
       ? '#94a3b8'
       : getProjectStatusMeta(activeProjObj.id).color
     : '#38bdf8';
@@ -7680,7 +7684,7 @@ function renderFullChatsView(container) {
         <div class="ai-chat-head-info" style="min-width:0;flex:1;">
           <h2 class="ai-chat-head-title" style="font-size:15.5px;margin-bottom:4px;">${escapeHtml(selected.title)}</h2>
           <div class="task-meta ai-chat-head-meta">
-            <span class="badge ${getProjectStatusMeta(selected.project).badgeClass}"><span class="lang-dot" style="background:${getProjectStatusMeta(selected.project).color};width:6px;height:6px;"></span>${escapeHtml(selected.project || '_general')}</span>
+            <span class="badge ${getProjectStatusMeta(selected.project).badgeClass}"><span class="lang-dot" style="background:${getProjectStatusMeta(selected.project).color};width:6px;height:6px;"></span>${escapeHtml(normalizeAiProjectId(selected.project))}</span>
             ${isSelectedProtected ? '<span class="badge badge-hold" title="Write-locked read-only repository">🔒 Protected</span>' : ''}
             <span class="badge desktop-chat-action">${escapeHtml(selected.status || 'active')}</span>
             <span class="muted-chip">${loadedAi?.turns?.length ?? selected.turnCount ?? 0} turns</span>
@@ -7992,7 +7996,7 @@ function renderFullChatsView(container) {
       },
       ...latestGroups.all.map((p) => {
         const displayLabel = getAiProjectDisplayLabel(p);
-        const dotColor = p.id === '_general' ? '#94a3b8' : getProjectStatusMeta(p.id).color;
+        const dotColor = p.id === 'other' ? '#94a3b8' : getProjectStatusMeta(p.id).color;
         return {
           value: p.id,
           label: `${displayLabel}${p.protected ? ' 🔒' : ''}`,
@@ -8212,7 +8216,7 @@ function renderFullChatsView(container) {
     if (artObj) promoteArtifactToProjectMaterials(selected, artObj);
   });
   container.querySelector('#auxAddProjMatBtn')?.addEventListener('click', () =>
-    openAddMaterialOrSkillModal('material', selected.project || '_general')
+    openAddMaterialOrSkillModal('material', normalizeAiProjectId(selected.project))
   );
   container.querySelector('#auxAddSkillBtn')?.addEventListener('click', () =>
     openAddMaterialOrSkillModal('skill', '')
@@ -9523,16 +9527,18 @@ function openChatEditorModal(existing, defaultProjectId = '') {
       </div>
       <div class="form-field">
         <label>${isEdit && existing?.folderPath ? 'Project Folder (Fixed after creation)' : 'Project Folder (Derived from Repos)'}</label>
-        ${isEdit && existing?.folderPath ? `<input type="hidden" name="project" value="${escapeHtml(c.project || '_general')}" />` : ''}
+        ${isEdit && existing?.folderPath ? `<input type="hidden" name="project" value="${escapeHtml(normalizeAiProjectId(c.project))}" />` : ''}
         <select class="glass-select" name="${isEdit && existing?.folderPath ? 'project_locked' : 'project'}" ${isEdit && existing?.folderPath ? 'disabled' : ''}>
-          <option value="_general" ${c.project === '_general' || c.project === 'general' ? 'selected' : ''}>General (Unlinked)</option>
-          ${allProjects
+          ${(allProjects.some((p) => String(p.id || '').toLowerCase() === 'other')
+            ? allProjects
+            : [...allProjects, { id: 'other', name: 'Other / General', repo: `${state.settings.owner || 'ravvel12233'}/other` }]
+          )
             .filter((p) => p.id !== '_general')
             .map(
               (p) =>
                 `<option value="${escapeHtml(p.id)}" ${
-                  doesProjectMatch(c.project, p.id, c.repo, p.repo) ? 'selected' : ''
-                }>${escapeHtml(p.name || p.id)}${p.protected ? ' (Protected)' : ''}</option>`
+                  doesProjectMatch(normalizeAiProjectId(c.project), p.id, c.repo, p.repo) ? 'selected' : ''
+                }>${escapeHtml(p.id === 'other' ? 'Other / General' : p.name || p.id)}${p.protected ? ' (Protected)' : ''}</option>`
             )
             .join('')}
         </select>
@@ -9594,7 +9600,7 @@ function openChatEditorModal(existing, defaultProjectId = '') {
     const fd = new FormData(e.target);
     const title = String(fd.get('title') || '').trim();
     const bodyText = String(fd.get('body') || '').trim();
-    const projVal = String(fd.get('project') || '_general');
+    const projVal = normalizeAiProjectId(fd.get('project'));
     const path = isEdit ? existing.path : `data/chats/${todayKey()}-${slugify(title)}.md`;
     const entry = {
       ...c,
