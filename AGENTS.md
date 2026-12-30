@@ -42,8 +42,23 @@ Briefly state: (1) what can be completed right now on GitHub, (2) why PC/Mac is 
 5. **Minimal, Clean Execution:** Avoid unnecessary dependencies or bloat; keep UI responsive across Desktop and iPhone PWA.
 <!-- GLOBAL-RULES:END -->
 
-## Project-Specific Guardrails (`project_dashboard`)
-- **Zero build step / zero npm dependencies** on `project_dashboard` static PWA; always bump `CACHE_NAME` in `sw.js` when shipping UI/JS changes.
-- **Never commit `.env`, `.env.local`, API keys, or tokens.**
-- **Never modify `tapdeck`, `tapdeck-mobile`, or `Life_DashBoard` (TapDeck Web)** unless explicitly asked.
-- On Windows PC, use **PowerShell 5.1 syntax** (`;` and `$LASTEXITCODE`, never `&&` or `||`).
+## Project-Specific Guardrails & Compact Context (project_dashboard)
+
+### Hard Guardrails
+- **Zero build step / zero npm dependencies:** Pure static ES-module PWA on GitHub Pages (`https://ravvel12233.github.io/project_dashboard/`). Never add bundlers or runtime `node_modules`.
+- **Always bump `CACHE_NAME` in `sw.js`** (currently `project-dashboard-v36`) whenever shipping HTML/CSS/JS changes.
+- **Locked UI conventions:** Work-only hub (**Tasks & Ideas** only — zero mentions of "Reminders"); tab name **AI Conversations**; **no Project delete button**; Circle Home × dark frosted-glass aesthetic with full Desktop (`1440×900`) + iPhone PWA (`390×844`) parity.
+- **Hard TapDeck write-lock:** NEVER modify `tapdeck`, `tapdeck-mobile`, or `Life_DashBoard` (`HARD_PROTECTED_REPOS` in `app.js`, `EXCLUDED_REPOS` in `modules/globalRulesSync.js`, `protected: true` / `syncGlobalRules: false` in `data/projects.json`).
+- **Secrets & shell:** Never commit `.env`, `.env.local`, PATs, or API keys (PAT/OpenRouter/Supabase credentials live strictly in browser storage). On Windows PC, use PowerShell 5.1 syntax (`;` and `$LASTEXITCODE`, never `&&` or `||`).
+
+### Compact Architecture Map (`v36`)
+- **Shell & Data:** `index.html`, `styles.css`, `app.js`, `sw.js` (`v36`), `manifest.webmanifest`, `data/projects.json`, `data/tasks.json`.
+- **Modules (`modules/`):**
+  - `githubApi.js` — GitHub Contents/Git Trees atomic commits, `ai/<slug>` preview branches, PR/merge, live deploy tracker, workflow polling, SHA `409` conflict-merge.
+  - `globalRulesSync.js` — Fetches `_global/rules/*.md` from `ai-conversations-UI`; auto-seeds `AGENTS.md`/`GEMINI.md`/`CLAUDE.md` on `+ Project` and updates `<!-- GLOBAL-RULES:START ... END -->` via **Sync Rules** (preserving project rules below `END`).
+  - `aiTools.js` — Sandboxed tool router (`list/read/search/edit_project_file`, `propose_code_edits`, `run_ci_check`, `write_artifact`, `create_work_task`, `propose_new_project`) writing strictly to `ai/<slug>`.
+  - `openRouterClient.js` — OpenRouter streaming (`Gemini`/`Claude`/`GPT`), dynamic context packing, history compaction, token/USD tracking (up to 25 agent rounds).
+  - `tapdeckBridge.js` — Zero-code Supabase bridge pulling from TapDeck's `Project Dashboard` Space (`sync_records`) and pushing back (`tapdeck_sync_push`).
+  - `markdown.js` — Frontmatter, Markdown, Mermaid, sandboxed HTML preview, RTL auto-detection.
+- **Cloud CI (`.github/workflows/`):** `verify-ui.yml` (`scripts/verify-ui-ci.mjs`, Node 24 headless Playwright Desktop + Mobile gates → `verify-shots/<slug>`) and `ai-ci-runner.yml` (`syntax` / `npm-test` / `npm-build` on `ai/**`).
+- **Local syntax check before push:** `node --check app.js; node --check sw.js; Get-ChildItem modules\*.js | ForEach-Object { node --check $_.FullName }`.
