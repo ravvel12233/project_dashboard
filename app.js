@@ -149,6 +149,7 @@ const state = {
     loadedImages: {}, // repoPath -> dataUrl
     activeProjectFilter: '',
     otherProjectsExpanded: false,
+    collapsedProjectGroups: new Set(),
     activeDetailTab: 'transcript',
     mobilePane: 'list', // 'list' | 'chat' | 'aux' (used on <= 820px phones)
     scrollToBottomChatId: '',
@@ -1119,7 +1120,16 @@ function closePopoverAndTaskMenus() {
   }
 }
 
-function openPopoverMenu({ anchorEl, title = '', items = [], currentValue = '', searchable = false, width = 204, onSelect }) {
+function openPopoverMenu({
+  anchorEl,
+  title = '',
+  items = [],
+  currentValue = '',
+  searchable = false,
+  searchPlaceholder = 'Search…',
+  width = 204,
+  onSelect,
+}) {
   const pop = document.getElementById('globalPopoverMenu');
   if (!pop || !anchorEl) return;
 
@@ -1138,16 +1148,22 @@ function openPopoverMenu({ anchorEl, title = '', items = [], currentValue = '', 
 
   const renderItems = (query = '') => {
     const q = String(query || '').trim().toLowerCase();
-    const visible = items.filter((it) => !q || String(it.label || '').toLowerCase().includes(q));
+    const visible = items.filter((it) => {
+      if (!q) return true;
+      const hay = `${it.label || ''} ${it.searchText || ''} ${it.subtitle || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
     if (!visible.length) {
       return '<div style="padding:10px;font-size:12px;color:var(--text-muted);text-align:center;">No matching options</div>';
     }
     return visible
       .map((it) => {
         const isSelected = String(it.value) === String(currentValue);
+        const tooltip = it.tooltip || it.label || '';
         return `
-          <button type="button" role="menuitemradio" aria-checked="${isSelected}" class="filter-dropdown-item ${isSelected ? 'active' : ''}" data-pop-val="${escapeHtml(it.value)}">
+          <button type="button" role="menuitemradio" aria-checked="${isSelected}" class="filter-dropdown-item ${isSelected ? 'active' : ''}" data-pop-val="${escapeHtml(it.value)}" title="${escapeHtml(tooltip)}">
             <span class="pop-item-left">
+              ${it.icon ? `<span class="pop-item-icon" aria-hidden="true">${escapeHtml(it.icon)}</span>` : ''}
               ${it.dotColor ? `<span class="lang-dot" style="background:${it.dotColor};width:7px;height:7px;" aria-hidden="true"></span>` : ''}
               <span class="pop-item-label">${escapeHtml(it.label)}</span>
             </span>
@@ -1162,7 +1178,11 @@ function openPopoverMenu({ anchorEl, title = '', items = [], currentValue = '', 
 
   pop.innerHTML = `
     ${title ? `<div class="global-popover-title">${escapeHtml(title)}</div>` : ''}
-    ${searchable ? `<input type="search" class="glass-input" id="globalPopoverSearch" placeholder="Search&hellip;" aria-label="Search options" />` : ''}
+    ${
+      searchable
+        ? `<input type="search" class="glass-input" id="globalPopoverSearch" placeholder="${escapeHtml(searchPlaceholder)}" aria-label="${escapeHtml(searchPlaceholder)}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />`
+        : ''
+    }
     <div class="global-popover-list" id="globalPopoverList">
       ${renderItems('')}
     </div>
@@ -1184,6 +1204,7 @@ function openPopoverMenu({ anchorEl, title = '', items = [], currentValue = '', 
 
   const searchInp = pop.querySelector('#globalPopoverSearch');
   if (searchInp) {
+    searchInp.addEventListener('click', (e) => e.stopPropagation());
     searchInp.addEventListener('input', () => {
       const listEl = pop.querySelector('#globalPopoverList');
       if (listEl) {
@@ -1191,7 +1212,9 @@ function openPopoverMenu({ anchorEl, title = '', items = [], currentValue = '', 
         bindButtons();
       }
     });
-    setTimeout(() => searchInp.focus(), 10);
+    if (window.innerWidth > 820) {
+      setTimeout(() => searchInp.focus(), 10);
+    }
   }
 }
 
@@ -1920,21 +1943,55 @@ function renderTurnsToMarkdownMirror(conv, turns) {
   return lines.join('\n');
 }
 
+function matchesAiChatProject(chat, projId, projRepo = '') {
+  const raw = String(chat?.project || '_general').trim() || '_general';
+  if (projId === '_general') {
+    return raw === '_general' || raw.toLowerCase() === 'general';
+  }
+  if (raw === '_general' || raw.toLowerCase() === 'general') return false;
+  return doesProjectMatch(raw, projId, chat?.repo || '', projRepo || '');
+}
+
+function getAiProjectDisplayLabel(proj) {
+  if (!proj) return 'All Projects';
+  if (proj.id === '_general') return 'General';
+  return proj.title || proj.name || proj.id;
+}
+
 function getAiProjectsGrouped() {
   const aiProjMap = new Map();
   const matchedKeys = new Set();
   const mergedProjects = getMergedProjects();
+  const allChats = state.chatsIndexDoc.chats || state.aiRepo.conversations || [];
+
+  const getChatStats = (projId, projRepo = '') => {
+    let count = 0;
+    let latest = '';
+    for (const c of allChats) {
+      if (matchesAiChatProject(c, projId, projRepo)) {
+        count += 1;
+        const upd = String(c.updated || c.created || '');
+        if (upd && upd > latest) latest = upd;
+      }
+    }
+    return { count, latest };
+  };
+
   for (const p of state.aiRepo.projects || []) {
     const pKey = String(p.id || '').toLowerCase();
+    if (!pKey) continue;
     const repoKey = resolveProjectRepoKey(p.id, p.repo);
     const liveMatch = mergedProjects.find((r) => doesProjectMatch(r.id, p.id, r.repo, p.repo));
+    const resolvedRepo = p.repo || liveMatch?.repo || '';
+    const stats = getChatStats(p.id, resolvedRepo);
     aiProjMap.set(pKey, {
       ...p,
-      repo: p.repo || liveMatch?.repo || '',
-      conversationCount: (state.aiRepo.conversations || []).filter((c) =>
-        doesProjectMatch(c.project, p.id, c.repo, p.repo)
-      ).length,
-      protected: isRepoProtected(p.id) || isRepoProtected(p.repo) || Boolean(p.protected),
+      name: p.name || liveMatch?.name || p.id,
+      title: liveMatch?.title || p.title || p.name || p.id,
+      repo: resolvedRepo,
+      conversationCount: stats.count,
+      lastUpdated: stats.latest || p.lastUpdated || '',
+      protected: isRepoProtected(p.id) || isRepoProtected(resolvedRepo) || Boolean(p.protected),
     });
     matchedKeys.add(pKey);
     if (repoKey) matchedKeys.add(repoKey);
@@ -1945,21 +2002,28 @@ function getAiProjectsGrouped() {
   // Merge all live GitHub repos from Projects tab so every repo is selectable right away (deduped by repo slug)
   for (const r of mergedProjects) {
     const key = String(r.id || '').toLowerCase();
+    if (!key) continue;
     const repoKey = resolveProjectRepoKey(r.id, r.repo);
-    if (!aiProjMap.has(key) && !matchedKeys.has(key) && (!repoKey || !matchedKeys.has(repoKey))) {
+    const alreadyExists =
+      aiProjMap.has(key) ||
+      matchedKeys.has(key) ||
+      (repoKey && matchedKeys.has(repoKey)) ||
+      Array.from(aiProjMap.values()).some((ex) => doesProjectMatch(ex.id, r.id, ex.repo, r.repo));
+    if (!alreadyExists) {
+      const resolvedRepo = r.repo || `${state.settings.owner}/${r.id}`;
+      const stats = getChatStats(r.id, resolvedRepo);
       aiProjMap.set(key, {
         id: r.id,
         name: r.name || r.id,
-        repo: r.repo || `${state.settings.owner}/${r.id}`,
-        protected: isRepoProtected(r.id) || isRepoProtected(r.repo),
+        title: r.title || r.name || r.id,
+        repo: resolvedRepo,
+        protected: isRepoProtected(r.id) || isRepoProtected(resolvedRepo),
         defaultModel: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
         notes: r.notes || '',
         folderPath: `projects/${r.id}`,
         materials: [],
-        conversationCount: (state.aiRepo.conversations || []).filter((c) =>
-          doesProjectMatch(c.project, r.id, c.repo, r.repo)
-        ).length,
-        lastUpdated: '',
+        conversationCount: stats.count,
+        lastUpdated: stats.latest,
         isLiveOnly: true,
       });
       matchedKeys.add(key);
@@ -1967,8 +2031,35 @@ function getAiProjectsGrouped() {
     }
   }
 
-  const all = Array.from(aiProjMap.values());
-  const active = all
+  // Guarantee every project referenced by any existing conversation (e.g. tapdeck, _general, custom slugs) appears in the filter
+  for (const c of allChats) {
+    const rawProj = String(c.project || '_general').trim() || '_general';
+    const isGen = rawProj === '_general' || rawProj.toLowerCase() === 'general';
+    const canonId = isGen ? '_general' : rawProj;
+    const key = canonId.toLowerCase();
+    const existing = Array.from(aiProjMap.values()).find((ex) => matchesAiChatProject(c, ex.id, ex.repo));
+    if (!existing && !aiProjMap.has(key)) {
+      const stats = getChatStats(canonId, c.repo || '');
+      aiProjMap.set(key, {
+        id: canonId,
+        name: isGen ? 'General' : canonId,
+        title: isGen ? 'General' : canonId,
+        repo: c.repo || '',
+        protected: isRepoProtected(canonId) || isRepoProtected(c.repo),
+        defaultModel: state.settings.defaultAiModel || 'google/gemini-2.5-flash',
+        notes: '',
+        folderPath: `projects/${canonId}`,
+        materials: [],
+        conversationCount: stats.count,
+        lastUpdated: stats.latest,
+        isFromConversation: true,
+      });
+      matchedKeys.add(key);
+    }
+  }
+
+  const allRaw = Array.from(aiProjMap.values());
+  const active = allRaw
     .filter((p) => p.conversationCount > 0 || (p.materials && p.materials.length > 0 && p.id !== '_general'))
     .sort((a, b) => {
       if (a.id === '_general') return 1;
@@ -1976,19 +2067,20 @@ function getAiProjectsGrouped() {
       return (
         String(b.lastUpdated || '').localeCompare(String(a.lastUpdated || '')) ||
         b.conversationCount - a.conversationCount ||
-        a.name.localeCompare(b.name)
+        getAiProjectDisplayLabel(a).localeCompare(getAiProjectDisplayLabel(b))
       );
     });
 
   const activeSet = new Set(active.map((p) => p.id.toLowerCase()));
-  const other = all
+  const other = allRaw
     .filter((p) => !activeSet.has(p.id.toLowerCase()))
     .sort((a, b) => {
       if (a.id === '_general') return 1;
       if (b.id === '_general') return -1;
-      return a.name.localeCompare(b.name);
+      return getAiProjectDisplayLabel(a).localeCompare(getAiProjectDisplayLabel(b));
     });
 
+  const all = [...active, ...other];
   return { active, other, all };
 }
 
@@ -3072,6 +3164,12 @@ function renderHomeView(container) {
 // ============================================================================
 // View 2: Projects
 // ============================================================================
+function getChatCountForProject(projectId, repo = '') {
+  return (state.chatsIndexDoc.chats || []).filter((c) =>
+    doesProjectMatch(c.project, projectId, c.repo, repo)
+  ).length;
+}
+
 function openProjectInTasksFolder(projectId) {
   state.scopeProjectId = '';
   state.view = 'tasks';
@@ -3080,24 +3178,76 @@ function openProjectInTasksFolder(projectId) {
   state.taskFilter.activeFolderProject = projectId;
   state.taskFilter.openMenu = null;
   saveUiPrefs({ taskGroupBy: 'project', taskProjectMode: 'folders' });
+  restorePortaledFilterMenus();
+  document.getElementById('mobileSheetScrim')?.classList.add('hidden');
+  closeGlobalPopover();
   closeMobileSidebar();
+  const mainEl = document.getElementById('mainView');
+  if (mainEl) mainEl.scrollTop = 0;
   renderAll();
+}
+
+function openProjectInChats(projectId) {
+  state.scopeProjectId = '';
+  state.aiRepo.activeProjectFilter = projectId || '';
+  state.aiRepo.mobilePane = 'list';
+  state.view = 'chats';
+  restorePortaledFilterMenus();
+  state.taskFilter.openMenu = null;
+  document.getElementById('mobileSheetScrim')?.classList.add('hidden');
+  closeGlobalPopover();
+  closeMobileSidebar();
+  const mainEl = document.getElementById('mainView');
+  if (mainEl) mainEl.scrollTop = 0;
+  renderAll();
+}
+
+function openProjectDestinationMenu(anchorEl, projectId) {
+  const p = getMergedProjects().find((x) => x.id === projectId) || { id: projectId, name: projectId, title: projectId, repo: '' };
+  const openTasks = getOpenTaskCountForProject(p.id);
+  const chatCount = getChatCountForProject(p.id, p.repo);
+  openPopoverMenu({
+    anchorEl,
+    title: `Open · ${p.title || p.name || p.id}`,
+    items: [
+      {
+        value: 'tasks',
+        label: 'Tasks',
+        dotColor: '#34d399',
+        meta: `${openTasks} open`,
+        tooltip: `Open Tasks filtered to ${p.title || p.name}`,
+      },
+      {
+        value: 'chats',
+        label: 'AI Conversations',
+        dotColor: '#38bdf8',
+        meta: `${chatCount}`,
+        tooltip: `Open AI Conversations filtered to ${p.title || p.name}`,
+      },
+    ],
+    currentValue: '',
+    width: 224,
+    onSelect: (choice) => {
+      if (choice === 'chats') openProjectInChats(p.id);
+      else openProjectInTasksFolder(p.id);
+    },
+  });
 }
 
 function renderProjectCardHtml(p, compact = false) {
   const stMeta = getProjectStatusMeta(p.id);
   const openTasks = getOpenTaskCountForProject(p.id);
+  const chatCount = getChatCountForProject(p.id, p.repo);
   const isScoped = state.scopeProjectId.toLowerCase() === p.id.toLowerCase();
 
   const metaParts = [
     p.language || '',
     p.isLiveGitHub && p.stars ? `★ ${p.stars}` : '',
     p.pushedAt ? relativeTime(p.pushedAt) : '',
-    `${openTasks} open`,
   ].filter(Boolean);
 
   return `
-    <article class="glass-card interactive project-card clickable-project" data-open-project-tasks="${escapeHtml(p.id)}" title="Open ${escapeHtml(p.name)} in Tasks">
+    <article class="glass-card interactive project-card clickable-project" data-open-project-menu="${escapeHtml(p.id)}" title="Open ${escapeHtml(p.title)} — choose Tasks or AI Conversations">
       <div class="project-card-top">
         <div class="project-title-wrap">
           <div class="project-name">
@@ -3113,8 +3263,18 @@ function renderProjectCardHtml(p, compact = false) {
       </div>
       <p class="project-desc">${escapeHtml(p.notes || 'No project notes yet.')}</p>
       <div class="project-deploy-slot" data-deploy-repo="${escapeHtml(String(p.repo || '').toLowerCase())}" data-deploy-live="${escapeHtml(p.liveUrl || '')}">${renderProjectDeployBadgeHtml(p.repo, p.liveUrl)}</div>
+      <div class="project-quick-nav" role="group" aria-label="Open ${escapeHtml(p.title)} in">
+        <button type="button" class="project-nav-btn" data-open-project-tasks="${escapeHtml(p.id)}" title="View Tasks for ${escapeHtml(p.title)}">
+          <span>Tasks</span>
+          <span class="project-nav-count">${openTasks}</span>
+        </button>
+        <button type="button" class="project-nav-btn" data-open-project-chats="${escapeHtml(p.id)}" title="View AI Conversations for ${escapeHtml(p.title)}">
+          <span>Conversations</span>
+          <span class="project-nav-count">${chatCount}</span>
+        </button>
+      </div>
       <div class="project-meta-strip">
-        <span>${escapeHtml(metaParts.join(' · '))}</span>
+        ${metaParts.length ? `<span>${escapeHtml(metaParts.join(' · '))}</span>` : ''}
         <div style="margin-left:auto;display:flex;gap:3px;align-items:center;flex-wrap:wrap;max-width:100%;">
           <button type="button" class="btn btn-xs ${isScoped ? 'btn-primary' : 'btn-ghost'}" data-scope-project="${escapeHtml(p.id)}">
             ${isScoped ? 'Scoped' : 'Filter'}
@@ -3129,12 +3289,10 @@ function renderProjectCardHtml(p, compact = false) {
   `;
 }
 
-function renderProjectsView(container) {
-  const allProjects = getMergedProjects();
+function getFilteredProjectsList(allProjects) {
   const q = state.projectFilter.query.trim().toLowerCase();
   const st = state.projectFilter.status;
-
-  const filtered = allProjects.filter((p) => {
+  return allProjects.filter((p) => {
     const resolved = getProjectStatusMeta(p.id).key;
     if (st !== 'all' && resolved !== st) return false;
     if (q) {
@@ -3143,6 +3301,23 @@ function renderProjectsView(container) {
     }
     return true;
   });
+}
+
+function renderProjectsGridMarkup(filtered, allProjects) {
+  return (
+    filtered.map((p) => renderProjectCardHtml(p, false)).join('') ||
+    `<div class="empty-state">${
+      allProjects.length === 0
+        ? 'No GitHub repositories loaded yet. Connect a GitHub PAT in Settings to sync private &amp; public repositories.'
+        : 'No repositories match your filter.'
+    }</div>`
+  );
+}
+
+function renderProjectsView(container) {
+  const allProjects = getMergedProjects();
+  const st = state.projectFilter.status;
+  const filtered = getFilteredProjectsList(allProjects);
 
   const projStatusTabs = [
     ['all', 'All', allProjects.length, ''],
@@ -3163,23 +3338,18 @@ function renderProjectsView(container) {
         </button>
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <input type="search" id="projectSearchInput" class="glass-input" style="width:210px;" placeholder="Search repositories&hellip;" aria-label="Search repositories" value="${escapeHtml(
+        <input type="search" id="projectSearchInput" class="glass-input" style="width:210px;" placeholder="Search repositories&hellip;" aria-label="Search repositories" autocomplete="off" autocorrect="off" spellcheck="false" value="${escapeHtml(
           state.projectFilter.query
         )}" />
         <button type="button" class="btn btn-primary btn-sm" id="projectsNewBtn">+&nbsp;New Project</button>
       </div>
     </div>
-    <div class="projects-grid">
-      ${
-        filtered.map((p) => renderProjectCardHtml(p, false)).join('') ||
-        `<div class="empty-state">${
-          allProjects.length === 0
-            ? 'No GitHub repositories loaded yet. Connect a GitHub PAT in Settings to sync private &amp; public repositories.'
-            : 'No repositories match your filter.'
-        }</div>`
-      }
+    <div class="projects-grid" id="projectsGridHost">
+      ${renderProjectsGridMarkup(filtered, allProjects)}
     </div>
   `;
+
+  const gridHost = container.querySelector('#projectsGridHost');
 
   container.querySelector('#projStatusFilterBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -3201,21 +3371,41 @@ function renderProjectsView(container) {
     });
   });
 
+  // Update ONLY the projects grid so search input focus & mobile keyboard are never lost while typing
   container.querySelector('#projectSearchInput')?.addEventListener('input', (e) => {
     state.projectFilter.query = e.target.value;
-    renderProjectsView(container);
+    if (!gridHost) return;
+    const latestAll = getMergedProjects();
+    const nextFiltered = getFilteredProjectsList(latestAll);
+    gridHost.innerHTML = renderProjectsGridMarkup(nextFiltered, latestAll);
+    bindProjectCardEvents(gridHost);
   });
 
   container.querySelector('#projectsNewBtn')?.addEventListener('click', () => openNewProjectModal());
 
-  bindProjectCardEvents(container);
+  bindProjectCardEvents(gridHost || container);
 }
 
 function bindProjectCardEvents(container) {
-  container.querySelectorAll('[data-open-project-tasks]').forEach((cardEl) => {
+  container.querySelectorAll('[data-open-project-menu]').forEach((cardEl) => {
     cardEl.addEventListener('click', (e) => {
       if (e.target.closest('button, a')) return;
-      openProjectInTasksFolder(cardEl.dataset.openProjectTasks);
+      e.stopPropagation();
+      openProjectDestinationMenu(cardEl, cardEl.dataset.openProjectMenu);
+    });
+  });
+
+  container.querySelectorAll('[data-open-project-tasks]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openProjectInTasksFolder(btn.dataset.openProjectTasks);
+    });
+  });
+
+  container.querySelectorAll('[data-open-project-chats]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openProjectInChats(btn.dataset.openProjectChats);
     });
   });
 
@@ -4586,7 +4776,7 @@ function renderTasksView(container) {
               ${state.scopeProjectId ? `Project: ${escapeHtml(state.scopeProjectId)}` : 'Projects'}&nbsp;<span aria-hidden="true">▾</span>
             </button>
             <div class="filter-dropdown-menu ${f.openMenu === 'project' ? '' : 'hidden'}" id="projectDropdownMenu" role="menu">
-              <input type="search" class="glass-input" id="projectDropdownSearch" placeholder="Search projects&hellip;" aria-label="Search projects" value="${escapeHtml(
+              <input type="search" class="glass-input" id="projectDropdownSearch" placeholder="Search projects&hellip;" aria-label="Search projects" autocomplete="off" autocorrect="off" spellcheck="false" value="${escapeHtml(
                 f.projectSearch || ''
               )}" />
               <div class="filter-dropdown-list" id="projectDropdownList">
@@ -4639,7 +4829,7 @@ function renderTasksView(container) {
               <line x1="20" y1="20" x2="16.65" y2="16.65"></line>
             </svg>
           </span>
-          <input type="search" id="taskSearchInput" class="glass-input" placeholder="Search tasks by name, date, or time&hellip;" aria-label="Search tasks by name, date, or time" value="${escapeHtml(
+          <input type="search" id="taskSearchInput" class="glass-input" placeholder="Search tasks by name, date, or time&hellip;" aria-label="Search tasks by name, date, or time" autocomplete="off" autocorrect="off" spellcheck="false" value="${escapeHtml(
             f.query || ''
           )}" />
         </div>
@@ -5220,7 +5410,7 @@ function renderTasksView(container) {
       btnEl?.setAttribute('aria-expanded', String(isOpen));
     }
     document.getElementById('mobileSheetScrim')?.classList.toggle('hidden', !state.taskFilter.openMenu);
-    if (state.taskFilter.openMenu === 'project') {
+    if (state.taskFilter.openMenu === 'project' && !isMobileViewport) {
       setTimeout(() => document.getElementById('projectDropdownSearch')?.focus(), 10);
     }
   };
@@ -5424,13 +5614,15 @@ const AI_SLASH_COMMANDS = [
 function getFilteredChats(query, status = 'all') {
   const q = String(query || '').trim().toLowerCase();
   const activeProj = state.aiRepo.activeProjectFilter || state.scopeProjectId || '';
+  const merged = q ? getMergedProjects() : null;
   return (state.chatsIndexDoc.chats || []).filter((c) => {
-    if (activeProj && !doesProjectMatch(c.project, activeProj, c.repo)) {
+    if (activeProj && !matchesAiChatProject(c, activeProj)) {
       return false;
     }
     if (status !== 'all' && (c.status || 'active') !== status) return false;
     if (q) {
-      const hay = `${c.title} ${c.summary || ''} ${c.project || ''} ${c.repo || ''} ${c.model || ''} ${(c.tags || []).join(' ')}`.toLowerCase();
+      const projObj = merged.find((p) => doesProjectMatch(p.id, c.project, p.repo, c.repo));
+      const hay = `${c.title} ${c.summary || ''} ${c.project || ''} ${projObj?.title || ''} ${c.repo || ''} ${c.model || ''} ${(c.tags || []).join(' ')}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -6835,11 +7027,140 @@ function openImageLightboxModal(title, src) {
   `);
 }
 
+function scheduleSafeChatsRerender(container) {
+  if (state.view !== 'chats') return;
+  const active = document.activeElement;
+  const isTypingInChats =
+    active &&
+    (active.id === 'fullChatSearch' ||
+      active.id === 'globalPopoverSearch' ||
+      active.id === 'aiAppendInput');
+  if (isTypingInChats) {
+    if (!active.dataset.deferredChatsRerender) {
+      active.dataset.deferredChatsRerender = '1';
+      active.addEventListener(
+        'blur',
+        () => {
+          delete active.dataset.deferredChatsRerender;
+          if (state.view === 'chats') renderFullChatsView(container);
+        },
+        { once: true }
+      );
+    }
+    return;
+  }
+  renderFullChatsView(container);
+}
+
+function renderChatsListMarkup({ chats, selectedId, activeProjFilter, groupedProjects, repoSlug, searchQuery = '' }) {
+  if (!chats.length) {
+    if (state.aiRepo.source === 'needs-pat') {
+      return `<div class="empty-state" style="padding:18px 14px;">
+        <p style="margin:0;font-size:12.5px;">Add your Fine-Grained GitHub PAT in Settings to unlock private repo <strong>${escapeHtml(repoSlug)}</strong> and all your synced chats.</p>
+        <button type="button" class="btn btn-primary btn-xs" id="mobileListAiSettingsBtn">Open GitHub Settings</button>
+      </div>`;
+    }
+    return `<div class="empty-state" style="padding:16px;">${
+      String(searchQuery || '').trim()
+        ? 'No conversations match your search.'
+        : 'No conversations in this project yet.'
+    }</div>`;
+  }
+
+  const renderChatItemBtn = (c, showProjectBadge) => `
+    <button type="button" class="chat-item ${selectedId && selectedId === c.id ? 'active' : ''}" data-select-chat="${escapeHtml(c.id)}">
+      <div class="chat-item-title">${c.pinned ? '★ ' : ''}${escapeHtml(c.title)}</div>
+      <div class="chat-item-summary">${escapeHtml(c.summary || c.folderPath || c.path)}</div>
+      <div class="chat-item-meta">
+        ${
+          showProjectBadge
+            ? `<span class="badge"><span class="lang-dot" style="background:${getProjectStatusMeta(c.project).color};width:6px;height:6px;"></span>${escapeHtml(c.project || '_general')}</span>`
+            : ''
+        }
+        ${c.branch ? '<span class="badge badge-in_progress">🌿 PR</span>' : ''}
+        ${c.turnCount ? `<span>${c.turnCount} turns</span>` : ''}
+        ${c.artifacts?.length ? `<span>📄 ${c.artifacts.length}</span>` : ''}
+        <span>${escapeHtml(String(c.updated || '').slice(0, 10))}</span>
+      </div>
+    </button>`;
+
+  if (activeProjFilter) {
+    return chats.map((c) => renderChatItemBtn(c, true)).join('');
+  }
+
+  // Unfiltered ("All Projects"): group conversations by project with collapsible toggles
+  const groupMap = new Map();
+  for (const c of chats) {
+    const matchedProj = (groupedProjects?.all || []).find((p) => matchesAiChatProject(c, p.id, p.repo)) || null;
+    const rawId = String(c.project || '_general').trim() || '_general';
+    const isGen = !matchedProj && (rawId === '_general' || rawId.toLowerCase() === 'general');
+    const groupId = matchedProj ? matchedProj.id : isGen ? '_general' : rawId;
+    const groupKey = groupId.toLowerCase();
+    if (!groupMap.has(groupKey)) {
+      const label = matchedProj ? getAiProjectDisplayLabel(matchedProj) : groupId === '_general' ? 'General' : groupId;
+      const color = groupId === '_general' ? '#94a3b8' : getProjectStatusMeta(groupId).color;
+      groupMap.set(groupKey, {
+        key: groupKey,
+        id: groupId,
+        label,
+        tooltip: matchedProj?.repo ? `${label} (${matchedProj.repo})` : label,
+        color,
+        protected: Boolean(matchedProj?.protected || isRepoProtected(groupId) || isRepoProtected(c.repo)),
+        latestUpdated: '',
+        items: [],
+      });
+    }
+    const g = groupMap.get(groupKey);
+    g.items.push(c);
+    const upd = String(c.updated || c.created || '');
+    if (upd && upd > g.latestUpdated) g.latestUpdated = upd;
+  }
+
+  const groups = Array.from(groupMap.values()).sort((a, b) => {
+    if (a.id === '_general') return 1;
+    if (b.id === '_general') return -1;
+    return (
+      String(b.latestUpdated || '').localeCompare(String(a.latestUpdated || '')) ||
+      b.items.length - a.items.length ||
+      a.label.localeCompare(b.label)
+    );
+  });
+
+  const hasSearch = Boolean(String(searchQuery || '').trim());
+  return groups
+    .map((g) => {
+      const isCollapsed = !hasSearch && state.aiRepo.collapsedProjectGroups.has(g.key);
+      return `
+        <div class="ai-chat-group ${isCollapsed ? 'is-collapsed' : ''}" data-chat-group="${escapeHtml(g.key)}">
+          <div class="ai-chat-group-head-row">
+            <button type="button" class="ai-chat-group-toggle" data-toggle-chat-group="${escapeHtml(g.key)}" aria-expanded="${!isCollapsed}" title="Toggle ${escapeHtml(g.label)} conversations">
+              <span class="group-chevron" aria-hidden="true">▾</span>
+              <span class="lang-dot" style="background:${g.color};width:6px;height:6px;" aria-hidden="true"></span>
+              <span class="ai-chat-group-name" title="${escapeHtml(g.tooltip)}">${escapeHtml(g.label)}${g.protected ? ' 🔒' : ''}</span>
+              <span class="muted-chip ai-chat-group-count">${g.items.length}</span>
+            </button>
+            <div class="ai-chat-group-actions">
+              <button type="button" class="ai-chat-group-filter-btn" data-focus-chat-project="${escapeHtml(g.id)}" title="Filter to ${escapeHtml(g.label)}" aria-label="Filter conversations to ${escapeHtml(g.label)}">Filter</button>
+              <button type="button" class="ai-proj-row-add" data-new-chat-proj="${escapeHtml(g.id)}" title="New conversation in ${escapeHtml(g.label)}" aria-label="New conversation in ${escapeHtml(g.label)}">+</button>
+            </div>
+          </div>
+          ${
+            isCollapsed
+              ? ''
+              : `<div class="ai-chat-group-items">
+                  ${g.items.map((c) => renderChatItemBtn(c, false)).join('')}
+                </div>`
+          }
+        </div>`;
+    })
+    .join('');
+}
+
 function renderFullChatsView(container) {
   const cfg = getAiRepoConfig();
   const repoSlug = `${cfg.owner}/${cfg.repo}`;
   const groupedProjects = getAiProjectsGrouped();
-  const activeProjFilter = state.aiRepo.activeProjectFilter || '';
+  const activeProjFilter = state.aiRepo.activeProjectFilter || state.scopeProjectId || '';
   const allConvsCount = (state.chatsIndexDoc.chats || []).length;
 
   const chats = getFilteredChats(state.chatFilter.query, state.chatFilter.status);
@@ -6854,12 +7175,12 @@ function renderFullChatsView(container) {
   const loadedLegacy = selected ? state.chatBodies[selected.path] : null;
   if (selected && ((selected.repoSource === 'ai-repo' && !loadedAi) || (!selected.repoSource && !loadedLegacy))) {
     ensureChatLoaded(selected.id).then(() => {
-      if (state.view === 'chats') renderFullChatsView(container);
+      scheduleSafeChatsRerender(container);
     });
   }
 
   const selectedProjMeta = selected
-    ? groupedProjects.all.find((p) => doesProjectMatch(p.id, selected.project, p.repo, selected.repo)) || null
+    ? groupedProjects.all.find((p) => matchesAiChatProject(selected, p.id, p.repo)) || null
     : null;
   const isSelectedProtected = selected ? isRepoProtected(selected.project) || isRepoProtected(selected.repo) : false;
 
@@ -6876,17 +7197,21 @@ function renderFullChatsView(container) {
   const proposals = selected ? state.aiRepo.pendingProjectProposals[selected.id] || [] : [];
   const verifyInfo = selected?.branch ? state.aiRepo.branchVerify[selected.id] || null : null;
 
-  const renderProjectRow = (p) => {
-    const isAct = Boolean(activeProjFilter) && doesProjectMatch(activeProjFilter, p.id, '', p.repo);
-    const stMeta = p.id === '_general' ? { color: '#94a3b8' } : getProjectStatusMeta(p.id);
-    return `
-      <div class="ai-proj-row ${isAct ? 'active' : ''}" role="button" tabindex="0" data-ai-proj-filter="${escapeHtml(p.id)}">
-        <span class="lang-dot" style="background:${stMeta.color};width:6px;height:6px;" aria-hidden="true"></span>
-        <span class="ai-proj-row-name">${escapeHtml(p.name || p.id)}${p.protected ? ' 🔒' : ''}</span>
-        <span class="muted-chip" style="padding:0 5px;font-size:10px;">${p.conversationCount || 0}</span>
-        <button type="button" class="ai-proj-row-add" data-new-chat-proj="${escapeHtml(p.id)}" title="New conversation in ${escapeHtml(p.name || p.id)}" aria-label="New conversation in ${escapeHtml(p.name || p.id)}">+</button>
-      </div>`;
-  };
+  const activeProjObj = activeProjFilter
+    ? groupedProjects.all.find((p) =>
+        activeProjFilter === '_general'
+          ? p.id === '_general'
+          : doesProjectMatch(activeProjFilter, p.id, '', p.repo)
+      ) || { id: activeProjFilter, name: activeProjFilter, title: activeProjFilter, conversationCount: chats.length }
+    : null;
+  const activeProjValue = activeProjObj ? activeProjObj.id : '';
+  const activeProjLabel = activeProjObj ? getAiProjectDisplayLabel(activeProjObj) : 'All Projects';
+  const activeProjCount = activeProjObj ? activeProjObj.conversationCount ?? chats.length : allConvsCount;
+  const activeProjColor = activeProjObj
+    ? activeProjObj.id === '_general'
+      ? '#94a3b8'
+      : getProjectStatusMeta(activeProjObj.id).color
+    : '#38bdf8';
 
   // --- Preview Branch & Cloud Playwright Verify Banner ---
   let verifyBannerHtml = '';
@@ -6975,7 +7300,7 @@ function renderFullChatsView(container) {
           const cachedImg = state.aiRepo.loadedImages[activeFileObj.path];
           if (cachedImg === undefined) {
             loadAiRepoAttachmentImage(activeFileObj.path).then(() => {
-              if (state.view === 'chats') renderFullChatsView(container);
+              scheduleSafeChatsRerender(container);
             });
           }
           const isImgErr = typeof cachedImg === 'string' && cachedImg.startsWith(AI_LOAD_ERR_PREFIX);
@@ -6998,7 +7323,7 @@ function renderFullChatsView(container) {
           const cachedHtml = state.aiRepo.loadedFiles[activeFileObj.path];
           if (cachedHtml === undefined) {
             loadAiRepoTextFile(activeFileObj.path).then(() => {
-              if (state.view === 'chats') renderFullChatsView(container);
+              scheduleSafeChatsRerender(container);
             });
           }
           const isHtmlErr = typeof cachedHtml === 'string' && cachedHtml.startsWith(AI_LOAD_ERR_PREFIX);
@@ -7025,7 +7350,7 @@ function renderFullChatsView(container) {
           const cachedCode = state.aiRepo.loadedFiles[activeFileObj.path];
           if (cachedCode === undefined) {
             loadAiRepoTextFile(activeFileObj.path).then(() => {
-              if (state.view === 'chats') renderFullChatsView(container);
+              scheduleSafeChatsRerender(container);
             });
           }
           const isCodeErr = typeof cachedCode === 'string' && cachedCode.startsWith(AI_LOAD_ERR_PREFIX);
@@ -7048,7 +7373,7 @@ function renderFullChatsView(container) {
           const cachedMd = state.aiRepo.loadedFiles[activeFileObj.path];
           if (cachedMd === undefined) {
             loadAiRepoTextFile(activeFileObj.path).then(() => {
-              if (state.view === 'chats') renderFullChatsView(container);
+              scheduleSafeChatsRerender(container);
             });
           }
           const isMdErr = typeof cachedMd === 'string' && cachedMd.startsWith(AI_LOAD_ERR_PREFIX);
@@ -7115,7 +7440,7 @@ function renderFullChatsView(container) {
         const cached = state.aiRepo.loadedFiles[activeMat.path];
         if (cached === undefined) {
           loadAiRepoTextFile(activeMat.path).then(() => {
-            if (state.view === 'chats') renderFullChatsView(container);
+            scheduleSafeChatsRerender(container);
           });
         }
         const isMatErr = typeof cached === 'string' && cached.startsWith(AI_LOAD_ERR_PREFIX);
@@ -7374,7 +7699,7 @@ function renderFullChatsView(container) {
     <div class="chats-workspace ${auxOpenClass}" data-mobile-pane="${escapeHtml(mobilePane)}">
       <section class="glass-card chats-list-pane">
         <div class="section-head">
-          <h2>AI Conversations (${chats.length})</h2>
+          <h2 id="chatsListHeading">AI Conversations (${chats.length})</h2>
           <div style="display:flex;gap:5px;">
             <button type="button" class="btn btn-ghost btn-xs" id="aiSidebarNewProjBtn" title="Create new GitHub project">+&nbsp;Project</button>
             <button type="button" class="btn btn-primary btn-xs" id="fullNewChatBtn">+&nbsp;New</button>
@@ -7389,54 +7714,41 @@ function renderFullChatsView(container) {
           <button type="button" class="btn btn-ghost btn-xs" id="aiRepoSettingsMiniBtn" style="min-height:22px;padding:2px 6px;">Config</button>
         </div>
 
-        <div class="ai-proj-tree" aria-label="Projects">
-          <button type="button" class="ai-proj-row ${!activeProjFilter ? 'active' : ''}" data-ai-proj-filter="">
-            <span class="ai-proj-row-name">All Projects</span>
-            <span class="muted-chip" style="padding:0 5px;font-size:10px;">${allConvsCount}</span>
+        <div class="ai-proj-filter-bar" aria-label="Filter conversations by project">
+          <button type="button" class="ai-proj-filter-trigger ${activeProjFilter ? 'active' : ''}" id="aiProjectFilterBtn" aria-haspopup="menu" aria-expanded="false" title="Filter AI conversations by project">
+            <span class="ai-proj-filter-left">
+              ${
+                activeProjFilter
+                  ? `<span class="lang-dot" style="background:${activeProjColor};width:7px;height:7px;" aria-hidden="true"></span>`
+                  : `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"></path></svg>`
+              }
+              <span class="ai-proj-filter-label">${escapeHtml(activeProjLabel)}</span>
+            </span>
+            <span class="ai-proj-filter-right">
+              <span class="muted-chip" style="padding:0 6px;font-size:10.5px;">${activeProjCount}</span>
+              <span class="ai-proj-filter-caret" aria-hidden="true">▾</span>
+            </span>
           </button>
-          ${groupedProjects.active.map(renderProjectRow).join('')}
           ${
-            groupedProjects.other.length
-              ? `
-            <button type="button" class="ai-proj-other-toggle" id="toggleOtherAiProjectsBtn" aria-expanded="${state.aiRepo.otherProjectsExpanded}">
-              <span>Other Repositories (${groupedProjects.other.length})</span>
-              <span aria-hidden="true">${state.aiRepo.otherProjectsExpanded ? '▾' : '▸'}</span>
-            </button>
-            ${state.aiRepo.otherProjectsExpanded ? groupedProjects.other.map(renderProjectRow).join('') : ''}
-          `
+            activeProjFilter
+              ? `<button type="button" class="icon-btn btn-xs ai-proj-clear-btn" id="aiClearProjectFilterBtn" title="Show all projects" aria-label="Clear project filter">✕</button>`
               : ''
           }
         </div>
 
-        <input type="search" id="fullChatSearch" class="glass-input" placeholder="Search AI conversations&hellip;" value="${escapeHtml(
+        <input type="search" id="fullChatSearch" class="glass-input" placeholder="Search AI conversations&hellip;" aria-label="Search AI conversations" autocomplete="off" autocorrect="off" spellcheck="false" value="${escapeHtml(
           state.chatFilter.query
         )}" />
 
-        <div class="chats-scroll">
-          ${
-            chats
-              .map(
-                (c) => `
-            <button type="button" class="chat-item ${selected && selected.id === c.id ? 'active' : ''}" data-select-chat="${escapeHtml(c.id)}">
-              <div class="chat-item-title">${c.pinned ? '★ ' : ''}${escapeHtml(c.title)}</div>
-              <div class="chat-item-summary">${escapeHtml(c.summary || c.folderPath || c.path)}</div>
-              <div class="chat-item-meta">
-                <span class="badge"><span class="lang-dot" style="background:${getProjectStatusMeta(c.project).color};width:6px;height:6px;"></span>${escapeHtml(c.project || '_general')}</span>
-                ${c.branch ? '<span class="badge badge-in_progress">🌿 PR</span>' : ''}
-                ${c.turnCount ? `<span>${c.turnCount} turns</span>` : ''}
-                ${c.artifacts?.length ? `<span>📄 ${c.artifacts.length}</span>` : ''}
-                <span>${escapeHtml(String(c.updated || '').slice(0, 10))}</span>
-              </div>
-            </button>`
-              )
-              .join('') ||
-            (state.aiRepo.source === 'needs-pat'
-              ? `<div class="empty-state" style="padding:18px 14px;">
-                  <p style="margin:0;font-size:12.5px;">Add your Fine-Grained GitHub PAT in Settings to unlock private repo <strong>${escapeHtml(repoSlug)}</strong> and all your synced chats.</p>
-                  <button type="button" class="btn btn-primary btn-xs" id="mobileListAiSettingsBtn">Open GitHub Settings</button>
-                </div>`
-              : '<div class="empty-state" style="padding:16px;">No conversations in this project yet.</div>')
-          }
+        <div class="chats-scroll" id="chatsListScrollHost">
+          ${renderChatsListMarkup({
+            chats,
+            selectedId: selected?.id || '',
+            activeProjFilter,
+            groupedProjects,
+            repoSlug,
+            searchQuery: state.chatFilter.query,
+          })}
         </div>
       </section>
 
@@ -7462,59 +7774,141 @@ function renderFullChatsView(container) {
 
   enhanceCodeCopyButtons(container);
 
+  const chatsListHost = container.querySelector('#chatsListScrollHost');
+  const chatsListHeadingEl = container.querySelector('#chatsListHeading');
+
+  const bindChatsListEvents = (root) => {
+    if (!root) return;
+    root.querySelector('#mobileListAiSettingsBtn')?.addEventListener('click', () => openSettingsModal('github'));
+
+    root.querySelectorAll('[data-toggle-chat-group]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.toggleChatGroup;
+        if (state.aiRepo.collapsedProjectGroups.has(key)) {
+          state.aiRepo.collapsedProjectGroups.delete(key);
+        } else {
+          state.aiRepo.collapsedProjectGroups.add(key);
+        }
+        refreshChatsListOnly();
+      });
+    });
+
+    root.querySelectorAll('[data-focus-chat-project]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.aiRepo.activeProjectFilter = btn.dataset.focusChatProject || '';
+        state.scopeProjectId = '';
+        renderAll();
+      });
+    });
+
+    root.querySelectorAll('[data-new-chat-proj]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openChatEditorModal(null, btn.dataset.newChatProj);
+      });
+    });
+
+    root.querySelectorAll('[data-select-chat]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        state.selectedChatId = btn.dataset.selectChat;
+        state.aiRepo.activeFilePath = '';
+        state.aiRepo.mobilePane = 'chat';
+        state.aiRepo.scrollToBottomChatId = state.selectedChatId;
+        renderFullChatsView(container);
+        await ensureChatLoaded(state.selectedChatId);
+        const nextConv = (state.chatsIndexDoc.chats || []).find((c) => c.id === state.selectedChatId);
+        if (nextConv) {
+          state.aiRepo.composer.model = nextConv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
+          if (nextConv.branch) checkBranchCloudVerify(nextConv, true);
+        }
+        scheduleSafeChatsRerender(container);
+      });
+    });
+  };
+
+  const refreshChatsListOnly = () => {
+    const nextChats = getFilteredChats(state.chatFilter.query, state.chatFilter.status);
+    if (chatsListHeadingEl) chatsListHeadingEl.textContent = `AI Conversations (${nextChats.length})`;
+    if (!chatsListHost) return;
+    chatsListHost.innerHTML = renderChatsListMarkup({
+      chats: nextChats,
+      selectedId: state.selectedChatId || '',
+      activeProjFilter,
+      groupedProjects,
+      repoSlug,
+      searchQuery: state.chatFilter.query,
+    });
+    bindChatsListEvents(chatsListHost);
+  };
+
   // --- Bind Left Sidebar Events ---
   container.querySelector('#fullNewChatBtn')?.addEventListener('click', () =>
-    openChatEditorModal(null, state.aiRepo.activeProjectFilter || '')
+    openChatEditorModal(null, activeProjFilter || '')
   );
   container.querySelector('#emptyNewChatBtn')?.addEventListener('click', () =>
-    openChatEditorModal(null, state.aiRepo.activeProjectFilter || '')
+    openChatEditorModal(null, activeProjFilter || '')
   );
   container.querySelector('#aiSidebarNewProjBtn')?.addEventListener('click', () => openNewProjectModal());
   container.querySelector('#aiRepoSettingsMiniBtn')?.addEventListener('click', () => openSettingsModal('ai'));
   container.querySelector('#emptyAiSettingsBtn')?.addEventListener('click', () => openSettingsModal('ai'));
-  container.querySelector('#mobileListAiSettingsBtn')?.addEventListener('click', () => openSettingsModal('github'));
 
-  container.querySelector('#toggleOtherAiProjectsBtn')?.addEventListener('click', () => {
-    state.aiRepo.otherProjectsExpanded = !state.aiRepo.otherProjectsExpanded;
-    renderFullChatsView(container);
-  });
-
-  container.querySelectorAll('[data-new-chat-proj]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      openChatEditorModal(null, btn.dataset.newChatProj);
+  container.querySelector('#aiProjectFilterBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const btn = e.currentTarget;
+    const latestGroups = getAiProjectsGrouped();
+    const totalCount = (state.chatsIndexDoc.chats || []).length;
+    const items = [
+      {
+        value: '',
+        label: 'All Projects',
+        dotColor: '#38bdf8',
+        meta: totalCount,
+        searchText: 'all projects everything unfiltered',
+        tooltip: 'Show conversations across all projects (grouped by project)',
+      },
+      ...latestGroups.all.map((p) => {
+        const displayLabel = getAiProjectDisplayLabel(p);
+        const dotColor = p.id === '_general' ? '#94a3b8' : getProjectStatusMeta(p.id).color;
+        return {
+          value: p.id,
+          label: `${displayLabel}${p.protected ? ' 🔒' : ''}`,
+          dotColor,
+          meta: p.conversationCount || 0,
+          searchText: `${displayLabel} ${p.name || ''} ${p.id || ''} ${p.repo || ''}`,
+          tooltip: p.repo ? `${displayLabel} (${p.repo})` : displayLabel,
+        };
+      }),
+    ];
+    openPopoverMenu({
+      anchorEl: btn,
+      title: 'Filter by Project',
+      items,
+      currentValue: activeProjValue,
+      searchable: true,
+      searchPlaceholder: 'Search projects…',
+      width: Math.max(248, Math.round(btn.getBoundingClientRect().width)),
+      onSelect: (val) => {
+        state.aiRepo.activeProjectFilter = val || '';
+        state.scopeProjectId = '';
+        renderAll();
+      },
     });
   });
 
-  container.querySelectorAll('[data-ai-proj-filter]').forEach((row) => {
-    row.addEventListener('click', (e) => {
-      if (e.target.closest('[data-new-chat-proj]')) return;
-      state.aiRepo.activeProjectFilter = row.dataset.aiProjFilter || '';
-      renderFullChatsView(container);
-    });
+  container.querySelector('#aiClearProjectFilterBtn')?.addEventListener('click', () => {
+    state.aiRepo.activeProjectFilter = '';
+    state.scopeProjectId = '';
+    renderAll();
   });
 
+  // Update ONLY the conversation list so #fullChatSearch focus & mobile keyboard are never lost while typing
   container.querySelector('#fullChatSearch')?.addEventListener('input', (e) => {
     state.chatFilter.query = e.target.value;
-    renderFullChatsView(container);
+    refreshChatsListOnly();
   });
 
-  container.querySelectorAll('[data-select-chat]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      state.selectedChatId = btn.dataset.selectChat;
-      state.aiRepo.activeFilePath = '';
-      state.aiRepo.mobilePane = 'chat';
-      state.aiRepo.scrollToBottomChatId = state.selectedChatId;
-      renderFullChatsView(container);
-      await ensureChatLoaded(state.selectedChatId);
-      const nextConv = (state.chatsIndexDoc.chats || []).find((c) => c.id === state.selectedChatId);
-      if (nextConv) {
-        state.aiRepo.composer.model = nextConv.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash';
-        if (nextConv.branch) checkBranchCloudVerify(nextConv, true);
-      }
-      if (state.view === 'chats') renderFullChatsView(container);
-    });
-  });
+  bindChatsListEvents(chatsListHost);
 
   // --- Bind Mobile Back & Aux Pane Events ---
   container.querySelector('#mobileChatBackBtn')?.addEventListener('click', () => {
@@ -9766,7 +10160,7 @@ function openCommandPalette() {
       <h3>Command Palette</h3>
       <button class="icon-btn" data-close-modal>✕</button>
     </div>
-    <input type="search" id="cmdSearchInput" class="glass-input" placeholder="Type a command, project, task, or chat..." autofocus />
+    <input type="search" id="cmdSearchInput" class="glass-input" placeholder="Type a command, project, task, or chat..." autocomplete="off" autocorrect="off" spellcheck="false" autofocus />
     <div class="cmd-list" id="cmdResultsList"></div>
   `);
 
@@ -9951,9 +10345,24 @@ function wireGlobalEvents() {
   document.getElementById('popoverScrim')?.addEventListener('click', closeGlobalPopover);
   document.getElementById('mobileSheetScrim')?.addEventListener('click', closeTaskDropdowns);
   window.addEventListener('click', closeTaskDropdowns);
+
+  let lastWindowWidth = window.innerWidth;
   window.addEventListener('resize', () => {
-    syncIosStandaloneViewportHeight();
-    closeGlobalPopover();
+    const widthChanged = Math.abs(window.innerWidth - lastWindowWidth) > 2;
+    lastWindowWidth = window.innerWidth;
+    const pop = document.getElementById('globalPopoverMenu');
+    const focusInsidePop = Boolean(pop && !pop.classList.contains('hidden') && pop.contains(document.activeElement));
+    const activeInputFocused = Boolean(
+      document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)
+    );
+    if (!activeInputFocused) {
+      syncIosStandaloneViewportHeight();
+    }
+    if (widthChanged && !focusInsidePop) {
+      closeGlobalPopover();
+    } else if (pop && !pop.classList.contains('hidden') && activePopoverAnchor && window.innerWidth > 820) {
+      positionGlobalPopover(pop, activePopoverAnchor);
+    }
     updateTopbarDeployPill();
   });
   window.addEventListener('orientationchange', () => setTimeout(syncIosStandaloneViewportHeight, 120));
