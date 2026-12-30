@@ -5,6 +5,7 @@ export const GLOBAL_RULES_END = '<!-- GLOBAL-RULES:END -->';
 export const EXCLUDED_REPOS = new Set([
   'tapdeck',
   'tapdeck-mobile',
+  'life_dashboard',
   'ai-conversations-ui',
   'skills-cloud-bridge',
 ]);
@@ -15,9 +16,17 @@ export function stripFrontmatter(raw) {
   return (m ? m[1] : text).trim();
 }
 
-export function isExcludedRepo(repoFullName) {
-  const name = String(repoFullName || '').split('/').pop().trim().toLowerCase();
-  return !name || EXCLUDED_REPOS.has(name);
+export function isExcludedRepo(repoFullName, extraExcluded = []) {
+  const full = String(repoFullName || '').trim().toLowerCase();
+  const name = full.split('/').pop().trim().toLowerCase();
+  if (!name || EXCLUDED_REPOS.has(name)) return true;
+  for (const item of extraExcluded || []) {
+    const clean = String(item || '').trim().toLowerCase();
+    if (!clean) continue;
+    const short = clean.includes('/') ? clean.split('/').pop() : clean;
+    if (clean === full || short === name) return true;
+  }
+  return false;
 }
 
 export function renderGlobalRulesBlock(ruleFiles) {
@@ -89,6 +98,10 @@ export function buildStarterGeminiMd(repoTitle = 'Project') {
     'Follow all Global Rules and Project-Specific Rules in [AGENTS.md](./AGENTS.md).',
     '',
   ].join('\n');
+}
+
+export function buildStarterClaudeMd() {
+  return '@AGENTS.md\n';
 }
 
 export async function fetchGlobalRulesBlock({
@@ -213,12 +226,23 @@ export async function seedNewRepoGlobalRules({
     token,
   });
 
+  await writeWithRetry({
+    owner,
+    repo,
+    branch,
+    path: 'CLAUDE.md',
+    content: buildStarterClaudeMd(),
+    message: 'Add starter CLAUDE.md pointing to AGENTS.md',
+    token,
+  });
+
   return { ok: true, skipped: false, ruleCount: ruleFiles.length };
 }
 
 export async function syncGlobalRulesToActiveRepos({
   projects = [],
   liveRepos = [],
+  extraExcluded = [],
   aiOwner = 'ravvel12233',
   aiRepo = 'ai-conversations-UI',
   aiBranch = 'main',
@@ -238,7 +262,7 @@ export async function syncGlobalRulesToActiveRepos({
   }
 
   const activeTargets = (projects || []).filter(
-    (p) => p?.repo && (p.status || 'active') === 'active' && p.syncGlobalRules !== false
+    (p) => p?.repo && (p.status || 'active') === 'active' && p.syncGlobalRules !== false && !p.protected
   );
 
   const updated = [];
@@ -255,7 +279,7 @@ export async function syncGlobalRulesToActiveRepos({
       onProgress({ current: i + 1, total: activeTargets.length, repo: repoSlug });
     }
 
-    if (!owner || !repo || isExcludedRepo(repoSlug)) {
+    if (!owner || !repo || isExcludedRepo(repoSlug, extraExcluded)) {
       skipped.push({ repo: repoSlug, reason: 'protected/excluded' });
       continue;
     }
@@ -278,7 +302,10 @@ export async function syncGlobalRulesToActiveRepos({
       const geminiFile = await readOptionalFile({ owner, repo, branch, path: 'GEMINI.md', token });
       const needsGemini = !geminiFile.exists;
 
-      if (!agentsChanged && !needsGemini) {
+      const claudeFile = await readOptionalFile({ owner, repo, branch, path: 'CLAUDE.md', token });
+      const needsClaude = !claudeFile.exists;
+
+      if (!agentsChanged && !needsGemini && !needsClaude) {
         unchanged.push(repoSlug);
         continue;
       }
@@ -303,6 +330,17 @@ export async function syncGlobalRulesToActiveRepos({
           path: 'GEMINI.md',
           content: buildStarterGeminiMd(title),
           message: 'Add starter GEMINI.md pointing to AGENTS.md',
+          token,
+        });
+      }
+      if (needsClaude) {
+        await writeRepoFile({
+          owner,
+          repo,
+          branch,
+          path: 'CLAUDE.md',
+          content: buildStarterClaudeMd(),
+          message: 'Add starter CLAUDE.md pointing to AGENTS.md',
           token,
         });
       }

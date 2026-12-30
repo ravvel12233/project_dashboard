@@ -86,6 +86,8 @@ function normalizeProjectStatus(raw) {
   return '';
 }
 
+const HARD_PROTECTED_REPOS = new Set(['tapdeck', 'tapdeck-mobile', 'life_dashboard']);
+
 const DEFAULT_SETTINGS = {
   owner: 'ravvel12233',
   repo: 'project_dashboard',
@@ -98,7 +100,7 @@ const DEFAULT_SETTINGS = {
   aiRepoBranch: 'main',
   openRouterKey: '',
   defaultAiModel: 'google/gemini-2.5-flash',
-  protectedRepos: 'tapdeck, tapdeck-mobile',
+  protectedRepos: 'tapdeck, tapdeck-mobile, Life_DashBoard',
   tapdeckSupabaseUrl: '',
   tapdeckAnonKey: '',
   tapdeckSpaceName: 'Project Dashboard',
@@ -1702,6 +1704,7 @@ function isRepoProtected(repoNameOrSlug) {
   const clean = String(repoNameOrSlug || '').trim().toLowerCase();
   if (!clean) return false;
   const shortName = clean.includes('/') ? clean.split('/').pop() : clean;
+  if (HARD_PROTECTED_REPOS.has(clean) || HARD_PROTECTED_REPOS.has(shortName)) return true;
   const protectedList = String(state.settings.protectedRepos || '')
     .split(',')
     .map((s) => s.trim().toLowerCase())
@@ -3342,7 +3345,7 @@ function renderProjectsView(container) {
         <input type="search" id="projectSearchInput" class="glass-input" style="width:210px;" placeholder="Search repositories&hellip;" aria-label="Search repositories" autocomplete="off" autocorrect="off" spellcheck="false" value="${escapeHtml(
           state.projectFilter.query
         )}" />
-        <button type="button" class="btn btn-ghost btn-sm" id="projectsSyncRulesBtn" title="Sync Global Rules from ai-conversations-UI into active repos (preserves project-specific rules; skips TapDeck)">Sync Rules</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="projectsSyncRulesBtn" title="Sync Global Rules from ai-conversations-UI into active repos (preserves project-specific rules; hard-skips TapDeck &amp; Life_DashBoard)">Sync Rules</button>
         <button type="button" class="btn btn-primary btn-sm" id="projectsNewBtn">+&nbsp;New Project</button>
       </div>
     </div>
@@ -3406,9 +3409,14 @@ async function handleSyncGlobalRulesClick(btnEl) {
   }
   try {
     const cfg = getAiRepoConfig();
+    const extraExcluded = String(state.settings.protectedRepos || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
     const res = await syncGlobalRulesToActiveRepos({
-      projects: state.projectsData?.projects || [],
+      projects: state.projectsDoc?.projects || [],
       liveRepos: state.liveRepos || [],
+      extraExcluded,
       aiOwner: cfg.owner,
       aiRepo: cfg.repo,
       aiBranch: cfg.branch,
@@ -3519,6 +3527,8 @@ function upsertProjectEntry(projectObj) {
     liveUrl: projectObj.liveUrl || '',
     notes: projectObj.notes || '',
     tags: Array.isArray(projectObj.tags) ? projectObj.tags : [],
+    ...(projectObj.protected !== undefined ? { protected: Boolean(projectObj.protected) } : {}),
+    ...(projectObj.syncGlobalRules !== undefined ? { syncGlobalRules: Boolean(projectObj.syncGlobalRules) } : {}),
   };
   const list = state.projectsDoc.projects || [];
   const idx = list.findIndex((p) => (p.id || p.name).toLowerCase() === clean.id.toLowerCase());
@@ -9952,8 +9962,8 @@ function openSettingsModal(initialTab = 'github') {
           </div>
           <div class="form-field full">
             <label>Protected Read-Only Repositories (comma separated)</label>
-            <input type="text" class="glass-input" name="protectedRepos" value="${escapeHtml(s.protectedRepos || 'tapdeck, tapdeck-mobile')}" placeholder="tapdeck, tapdeck-mobile" />
-            <p class="form-hint">Hard write-lock in dashboard code: AI conversations cannot edit or commit to these repos.</p>
+            <input type="text" class="glass-input" name="protectedRepos" value="${escapeHtml(s.protectedRepos || 'tapdeck, tapdeck-mobile, Life_DashBoard')}" placeholder="tapdeck, tapdeck-mobile, Life_DashBoard" />
+            <p class="form-hint">Hard write-lock in dashboard code: TapDeck (<code>tapdeck</code>, <code>tapdeck-mobile</code>, <code>Life_DashBoard</code>) and any repos listed here can never be edited or rule-synced.</p>
           </div>
           <div class="modal-footer full" style="grid-column:1/-1;">
             <button type="button" class="btn btn-sm" id="testAiRepoBtn" style="margin-right:auto;">Test AI Repo</button>
@@ -10082,7 +10092,7 @@ function openSettingsModal(initialTab = 'github') {
         aiRepoBranch: String(fd.get('aiRepoBranch') || 'main').trim(),
         defaultAiModel: String(fd.get('defaultAiModel') || 'google/gemini-2.5-flash').trim(),
         openRouterKey: String(fd.get('openRouterKey') || '').trim(),
-        protectedRepos: String(fd.get('protectedRepos') || 'tapdeck, tapdeck-mobile').trim(),
+        protectedRepos: String(fd.get('protectedRepos') || 'tapdeck, tapdeck-mobile, Life_DashBoard').trim(),
       });
       state.aiRepo.loadedTranscripts = {};
       state.aiRepo.loadedFiles = {};

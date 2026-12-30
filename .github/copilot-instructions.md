@@ -21,5 +21,5 @@ Before starting any task (or as soon as a limit appears), evaluate whether it wo
 ## 3. Repository Guardrails (`project_dashboard`)
 - **Zero build step / zero npm dependencies** on `project_dashboard` static PWA; always bump `CACHE_NAME` in `sw.js` when shipping UI/JS changes.
 - **Never commit `.env`, `.env.local`, API keys, or tokens.**
-- **Never modify `tapdeck` or `tapdeck-mobile`** unless explicitly asked.
+- **Never modify `tapdeck`, `tapdeck-mobile`, or `Life_DashBoard` (TapDeck Web)** unless explicitly asked.
 - On Windows PC, use **PowerShell 5.1 syntax** (`;` and `$LASTEXITCODE`, never `&&` or `||`).

@@ -28,14 +28,14 @@ Briefly state: (1) what can be completed right now on GitHub, (2) why PC/Mac is 
 
 ## 4. Hard Safety Boundaries
 - **Never commit `.env`, `.env.local`, API keys, tokens, or browser cookies** to any GitHub repo.
-- **Never modify `tapdeck` or `tapdeck-mobile`** unless the user explicitly unlocks/asks for it.
+- **Never modify `tapdeck`, `tapdeck-mobile`, or `Life_DashBoard` (TapDeck Web)** unless the user explicitly unlocks/asks for it.
 - On Windows PC, use **PowerShell 5.1 syntax** (`;` and `$LASTEXITCODE`, never `&&` or `||`).
 
 ---
 
 # Global Rules (Applied Across All Projects & Models)
 
-1. **TapDeck Read-Only Boundary:** NEVER modify code in `tapdeck` or `tapdeck-mobile` unless explicitly unlocked by the user. TapDeck is the personal Life OS; `project_dashboard` is the Work-Only Hub.
+1. **TapDeck Read-Only Boundary:** NEVER modify code in `tapdeck`, `tapdeck-mobile`, or `Life_DashBoard` (TapDeck Web) unless explicitly unlocked by the user. TapDeck is the personal Life OS; `project_dashboard` is the Work-Only Hub.
 2. **Project Isolation by Default:** Each conversation is scoped to its bound project repository, its own conversation folder, its project's `_materials/`, and `_global/` (read-only unless explicitly confirmed).
 3. **Preview Branch Before Main:** Code edits from web/phone chats go to a preview branch (`ai/<chat-slug>`) first for automated verification before merging to `main`.
 4. **Windows Local Shell Compatibility:** When writing shell instructions for the local PC, use Windows PowerShell 5.1 syntax (`;` and `$LASTEXITCODE`, never `&&` or `||`).
@@ -45,5 +45,5 @@ Briefly state: (1) what can be completed right now on GitHub, (2) why PC/Mac is 
 ## Project-Specific Guardrails (`project_dashboard`)
 - **Zero build step / zero npm dependencies** on `project_dashboard` static PWA; always bump `CACHE_NAME` in `sw.js` when shipping UI/JS changes.
 - **Never commit `.env`, `.env.local`, API keys, or tokens.**
-- **Never modify `tapdeck` or `tapdeck-mobile`** unless explicitly asked.
+- **Never modify `tapdeck`, `tapdeck-mobile`, or `Life_DashBoard` (TapDeck Web)** unless explicitly asked.
 - On Windows PC, use **PowerShell 5.1 syntax** (`;` and `$LASTEXITCODE`, never `&&` or `||`).
