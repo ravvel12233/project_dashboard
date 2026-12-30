@@ -213,7 +213,12 @@ try {
     report.pageErrors.length > 0 ||
     report.consoleErrors.length > 0 ||
     !report.checks.desktopOverflow ||
-    !report.checks.mobileOverflow
+    !report.checks.mobileOverflow ||
+    !report.checks.mobileTaskDropdownInViewport ||
+    !report.checks.mobileQcKbdHidden ||
+    !report.checks.mobileQcFooterClear ||
+    !report.checks.mobileNavFlush ||
+    !report.checks.mobileFabClear
   ) {
     report.passed = false;
   }

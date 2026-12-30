@@ -803,29 +803,7 @@ export async function commitMultipleFiles({
   const baseUrl = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
   const headers = { ...buildHeaders(token), 'Content-Type': 'application/json' };
 
-  // 1. Get current branch HEAD commit SHA
-  const refRes = await fetch(`${baseUrl}/git/ref/heads/${encodeURIComponent(branch)}`, {
-    headers: buildHeaders(token),
-    cache: 'no-store',
-  });
-  if (!refRes.ok) {
-    const err = await refRes.json().catch(() => ({}));
-    throw new Error(err.message || `Could not read branch ${branch} (${refRes.status})`);
-  }
-  const refData = await refRes.json();
-  const baseCommitSha = refData.object?.sha;
-  if (!baseCommitSha) throw new Error('Missing base commit SHA.');
-
-  // 2. Get base commit tree SHA
-  const commitRes = await fetch(`${baseUrl}/git/commits/${encodeURIComponent(baseCommitSha)}`, {
-    headers: buildHeaders(token),
-    cache: 'no-store',
-  });
-  if (!commitRes.ok) throw new Error(`Could not read base commit (${commitRes.status})`);
-  const commitData = await commitRes.json();
-  const baseTreeSha = commitData.tree?.sha;
-
-  // 3. Create blobs for all added/modified files
+  // 1. Create blobs once for all added/modified files (reusable across fast-forward retries)
   const treeEntries = [];
   for (const f of files) {
     const cleanPath = String(f.path || '').replace(/^\/+/, '');
@@ -854,7 +832,7 @@ export async function commitMultipleFiles({
     });
   }
 
-  // 4. Add deletion entries (sha: null removes file from tree)
+  // 2. Add deletion entries (sha: null removes file from tree)
   for (const delPath of deletePaths) {
     const cleanDel = String(delPath || '').replace(/^\/+/, '');
     if (!cleanDel) continue;
@@ -866,55 +844,82 @@ export async function commitMultipleFiles({
     });
   }
 
-  if (!treeEntries.length) return { ok: true, commitSha: baseCommitSha, unchanged: true };
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // 3. Get current branch HEAD commit SHA
+    const refRes = await fetch(`${baseUrl}/git/ref/heads/${encodeURIComponent(branch)}`, {
+      headers: buildHeaders(token),
+      cache: 'no-store',
+    });
+    if (!refRes.ok) {
+      const err = await refRes.json().catch(() => ({}));
+      throw new Error(err.message || `Could not read branch ${branch} (${refRes.status})`);
+    }
+    const refData = await refRes.json();
+    const baseCommitSha = refData.object?.sha;
+    if (!baseCommitSha) throw new Error('Missing base commit SHA.');
+    if (!treeEntries.length) return { ok: true, commitSha: baseCommitSha, unchanged: true };
 
-  // 5. Create new tree
-  const treeRes = await fetch(`${baseUrl}/git/trees`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      base_tree: baseTreeSha,
-      tree: treeEntries,
-    }),
-  });
-  if (!treeRes.ok) {
-    const err = await treeRes.json().catch(() => ({}));
-    throw new Error(err.message || `Git tree creation failed (${treeRes.status})`);
-  }
-  const newTree = await treeRes.json();
+    // 4. Get base commit tree SHA
+    const commitRes = await fetch(`${baseUrl}/git/commits/${encodeURIComponent(baseCommitSha)}`, {
+      headers: buildHeaders(token),
+      cache: 'no-store',
+    });
+    if (!commitRes.ok) throw new Error(`Could not read base commit (${commitRes.status})`);
+    const commitData = await commitRes.json();
+    const baseTreeSha = commitData.tree?.sha;
 
-  // 6. Create new commit
-  const newCommitRes = await fetch(`${baseUrl}/git/commits`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      message,
-      tree: newTree.sha,
-      parents: [baseCommitSha],
-    }),
-  });
-  if (!newCommitRes.ok) {
-    const err = await newCommitRes.json().catch(() => ({}));
-    throw new Error(err.message || `Git commit creation failed (${newCommitRes.status})`);
-  }
-  const newCommit = await newCommitRes.json();
+    // 5. Create new tree
+    const treeRes = await fetch(`${baseUrl}/git/trees`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        base_tree: baseTreeSha,
+        tree: treeEntries,
+      }),
+    });
+    if (!treeRes.ok) {
+      const err = await treeRes.json().catch(() => ({}));
+      throw new Error(err.message || `Git tree creation failed (${treeRes.status})`);
+    }
+    const newTree = await treeRes.json();
 
-  // 7. Update branch ref to point to new commit
-  const updateRefRes = await fetch(`${baseUrl}/git/refs/heads/${encodeURIComponent(branch)}`, {
-    method: 'PATCH',
-    headers,
-    body: JSON.stringify({ sha: newCommit.sha, force: false }),
-  });
-  if (!updateRefRes.ok) {
+    // 6. Create new commit
+    const newCommitRes = await fetch(`${baseUrl}/git/commits`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        message,
+        tree: newTree.sha,
+        parents: [baseCommitSha],
+      }),
+    });
+    if (!newCommitRes.ok) {
+      const err = await newCommitRes.json().catch(() => ({}));
+      throw new Error(err.message || `Git commit creation failed (${newCommitRes.status})`);
+    }
+    const newCommit = await newCommitRes.json();
+
+    // 7. Update branch ref (retry cleanly if a concurrent bot commit advanced HEAD)
+    const updateRefRes = await fetch(`${baseUrl}/git/refs/heads/${encodeURIComponent(branch)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ sha: newCommit.sha, force: false }),
+    });
+    if (updateRefRes.ok) {
+      return {
+        ok: true,
+        commitSha: newCommit.sha,
+        commitUrl: newCommit.html_url || `https://github.com/${owner}/${repo}/commit/${newCommit.sha}`,
+      };
+    }
     const err = await updateRefRes.json().catch(() => ({}));
+    if ((updateRefRes.status === 422 || updateRefRes.status === 409) && attempt < maxAttempts) {
+      await new Promise((r) => setTimeout(r, 650 * attempt));
+      continue;
+    }
     throw new Error(err.message || `Branch update failed (${updateRefRes.status})`);
   }
-
-  return {
-    ok: true,
-    commitSha: newCommit.sha,
-    commitUrl: newCommit.html_url || `https://github.com/${owner}/${repo}/commit/${newCommit.sha}`,
-  };
 }
 
 // ============================================================================

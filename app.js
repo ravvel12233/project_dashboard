@@ -1988,9 +1988,12 @@ function getAiProjectsGrouped() {
 const AI_LOAD_ERR_PREFIX = '__AI_LOAD_ERROR__:';
 const aiFileLoadsInFlight = new Map();
 
-async function loadAiRepoTextFile(repoPath) {
+async function loadAiRepoTextFile(repoPath, { retryError = false } = {}) {
   if (!repoPath) return '';
-  if (state.aiRepo.loadedFiles[repoPath] !== undefined) return state.aiRepo.loadedFiles[repoPath];
+  const cached = state.aiRepo.loadedFiles[repoPath];
+  if (cached !== undefined && !(retryError && typeof cached === 'string' && cached.startsWith(AI_LOAD_ERR_PREFIX))) {
+    return cached;
+  }
   const inflightKey = `text:${repoPath}`;
   if (aiFileLoadsInFlight.has(inflightKey)) return aiFileLoadsInFlight.get(inflightKey);
   const cfg = getAiRepoConfig();
@@ -2066,7 +2069,7 @@ async function ensureChatLoaded(chatId) {
 
   if (entry.repoSource === 'ai-repo') {
     const cachedTranscript = state.aiRepo.loadedTranscripts[entry.id];
-    if (cachedTranscript) {
+    if (cachedTranscript && !cachedTranscript.loadFailed) {
       mergeHydratedAiMeta(entry, cachedTranscript.meta);
       if (aiRepoEntry) mergeHydratedAiMeta(aiRepoEntry, cachedTranscript.meta);
       return;
@@ -2074,6 +2077,7 @@ async function ensureChatLoaded(chatId) {
     const cfg = getAiRepoConfig();
     let turns = [];
     let markdown = '';
+    let loadFailed = false;
     try {
       const [trRes, metaRes] = await Promise.all([
         entry.transcriptPath
@@ -2083,7 +2087,7 @@ async function ensureChatLoaded(chatId) {
               branch: cfg.branch,
               path: entry.transcriptPath,
               token: cfg.token,
-            }).catch(() => null)
+            }).catch((err) => ({ __err: err }))
           : Promise.resolve(null),
         entry.metaPath
           ? readExternalRepoFile({
@@ -2095,8 +2099,10 @@ async function ensureChatLoaded(chatId) {
             }).catch(() => null)
           : Promise.resolve(null),
       ]);
-      if (trRes?.content) {
+      if (trRes && !trRes.__err && trRes.content) {
         turns = parseTranscriptJsonl(trRes.content);
+      } else if (trRes?.__err && Number(entry.turnCount) > 0) {
+        loadFailed = true;
       }
       if (metaRes?.content) {
         try {
@@ -2107,7 +2113,7 @@ async function ensureChatLoaded(chatId) {
           // ignore malformed meta
         }
       }
-      if (!turns.length && entry.markdownPath) {
+      if (!turns.length && entry.markdownPath && !loadFailed) {
         const mdRes = await readExternalRepoFile({
           owner: cfg.owner,
           repo: cfg.repo,
@@ -2116,8 +2122,11 @@ async function ensureChatLoaded(chatId) {
           token: cfg.token,
         });
         markdown = mdRes.content;
+      } else if (loadFailed) {
+        markdown = `_Unable to load transcript from ${cfg.owner}/${cfg.repo}: ${trRes?.__err?.message || 'network error'}_`;
       }
     } catch (err) {
+      loadFailed = Number(entry.turnCount) > 0;
       markdown = `_Unable to load conversation from ${cfg.owner}/${cfg.repo}: ${err.message}_`;
     }
 
@@ -2128,7 +2137,7 @@ async function ensureChatLoaded(chatId) {
         .map((t) => `**${t.role === 'user' ? 'You' : 'Assistant'}:** ${t.text || ''}`)
         .join('\n\n---\n\n');
 
-    state.aiRepo.loadedTranscripts[entry.id] = { turns, markdown, meta: entry };
+    state.aiRepo.loadedTranscripts[entry.id] = { turns, markdown, meta: entry, loadFailed };
     state.chatBodies[entry.path] = { raw: previewBody, meta: entry, body: previewBody };
     return;
   }
@@ -2418,11 +2427,20 @@ async function appendAiConversationTurn(conv, text, role = 'user') {
   const clean = String(text || '').trim();
   if (!conv || !clean) return;
   await ensureChatLoaded(conv.id);
-  const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [], markdown: '', meta: conv };
+  const loaded = state.aiRepo.loadedTranscripts[conv.id];
+  if (
+    !loaded ||
+    loaded.loadFailed ||
+    (Number(conv.turnCount) > 0 && (!Array.isArray(loaded.turns) || loaded.turns.length === 0))
+  ) {
+    toast('Could not load existing transcript from GitHub — tap Refresh before appending.', 'err');
+    return;
+  }
   const nowIso = new Date().toISOString();
   const nextTurn = {
     id: `turn_${loaded.turns.length + 1}`,
     role,
+    source: 'web',
     timestamp: nowIso,
     text: clean,
     attachments: [],
@@ -2508,6 +2526,8 @@ async function deleteChatEntry(entry) {
       } catch (err) {
         toast(`Failed to delete from GitHub: ${err.message}`, 'err');
       }
+    } else {
+      saveLocalDrafts();
     }
     return;
   }
@@ -4075,9 +4095,9 @@ function getProjectColorDot(projectName) {
  * harmonized with the project's unified status (Active / In Progress / Planning / Hold / Closed).
  */
 function computeProjectFolderStats(projectLabel, visibleItems) {
-  const key = String(projectLabel || 'Unassigned').toLowerCase();
-  const allForProject = (state.tasksDoc.items || []).filter(
-    (t) => String(t.projectId || 'Unassigned').toLowerCase() === key
+  const isUnassigned = !projectLabel || String(projectLabel).toLowerCase() === 'unassigned';
+  const allForProject = (state.tasksDoc.items || []).filter((t) =>
+    isUnassigned ? !t.projectId : doesProjectMatch(t.projectId, projectLabel)
   );
   const totalCount = allForProject.length;
   const doneCount = allForProject.filter((t) => t.done).length;
@@ -4336,8 +4356,9 @@ function renderTasksListMarkup(filtered) {
   // Group by Project + Folders drill-in mode
   if (groupBy === 'project' && projectMode === 'folders') {
     if (activeFolderProject) {
-      const folderItems = filtered.filter(
-        (t) => (t.projectId || 'Unassigned').toLowerCase() === activeFolderProject.toLowerCase()
+      const isUnassigned = activeFolderProject.toLowerCase() === 'unassigned';
+      const folderItems = filtered.filter((t) =>
+        isUnassigned ? !t.projectId : doesProjectMatch(t.projectId, activeFolderProject)
       );
       const pStats = computeProjectFolderStats(activeFolderProject, folderItems);
       const innerHtml =
@@ -4668,8 +4689,9 @@ function renderTasksView(container) {
       const gKey = tbody.dataset.taskTbody || 'all';
       let baseItems = filtered;
       if (gKey.startsWith('folder:') && activeFolderProject) {
-        baseItems = filtered.filter(
-          (t) => (t.projectId || 'Unassigned').toLowerCase() === activeFolderProject.toLowerCase()
+        const isUnassigned = activeFolderProject.toLowerCase() === 'unassigned';
+        baseItems = filtered.filter((t) =>
+          isUnassigned ? !t.projectId : doesProjectMatch(t.projectId, activeFolderProject)
         );
       } else if (gKey !== 'all' && groupedMap && groupedMap.has(gKey)) {
         baseItems = groupedMap.get(gKey);
@@ -5453,7 +5475,7 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
   // 1. Global Rules (_global/rules/*)
   const rules = state.aiRepo.global?.rules || [];
   for (const r of rules.slice(0, 4)) {
-    const txt = await loadAiRepoTextFile(r.path);
+    const txt = await loadAiRepoTextFile(r.path, { retryError: true });
     if (txt && !txt.startsWith(AI_LOAD_ERR_PREFIX) && !txt.startsWith('_Unable')) {
       sections.push(`\n## Global Rule: ${r.name}\n${txt.slice(0, 6000)}`);
       loadedRules.push({ name: r.name, chars: Math.min(txt.length, 6000) });
@@ -5465,6 +5487,7 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
     const repoRuleKey = `repo_rules:${owner}/${repo}`.toLowerCase();
     let repoRuleEntry = state.aiRepo.loadedFiles[repoRuleKey];
     if (repoRuleEntry === undefined) {
+      let allNotFound = true;
       repoRuleEntry = null;
       for (const candidateFile of ['AGENTS.md', 'GEMINI.md']) {
         try {
@@ -5479,11 +5502,14 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
             repoRuleEntry = { file: candidateFile, content: rFile.content.trim() };
             break;
           }
-        } catch {
-          // try next candidate
+        } catch (err) {
+          if (err?.status !== 404) allNotFound = false;
         }
       }
-      state.aiRepo.loadedFiles[repoRuleKey] = repoRuleEntry;
+      // Only cache negative miss if every candidate genuinely returned 404 (avoid poisoning on transient network error)
+      if (repoRuleEntry || allNotFound) {
+        state.aiRepo.loadedFiles[repoRuleKey] = repoRuleEntry;
+      }
     }
     if (repoRuleEntry?.content) {
       sections.push(`\n## Repository Rules (${owner}/${repo}/${repoRuleEntry.file})\n${repoRuleEntry.content.slice(0, 6000)}`);
@@ -5499,7 +5525,7 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
   for (const skId of activeSkills) {
     const sk = allSkills.find((s) => s.id === skId);
     if (!sk) continue;
-    const txt = await loadAiRepoTextFile(sk.path);
+    const txt = await loadAiRepoTextFile(sk.path, { retryError: true });
     if (txt && !txt.startsWith(AI_LOAD_ERR_PREFIX) && !txt.startsWith('_Unable')) {
       sections.push(`\n## Active Skill: ${sk.name}\n${txt.slice(0, 30000)}`);
       loadedSkills.push({ name: sk.name, chars: Math.min(txt.length, 30000) });
@@ -5509,7 +5535,7 @@ async function buildAiSystemPromptDetailed({ conv, projectMeta, activeSkills = [
   // 3. Project-Global Materials (projects/<proj>/_materials/*)
   const mats = (projectMeta?.materials || []).filter((m) => m.name.endsWith('.md')).slice(0, 4);
   for (const m of mats) {
-    const txt = await loadAiRepoTextFile(m.path);
+    const txt = await loadAiRepoTextFile(m.path, { retryError: true });
     if (txt && !txt.startsWith(AI_LOAD_ERR_PREFIX) && !txt.startsWith('_Unable')) {
       sections.push(`\n## Project Material (${m.name})\n${txt.slice(0, 6000)}`);
       loadedMaterials.push({ name: m.name, chars: Math.min(txt.length, 6000) });
@@ -6099,7 +6125,12 @@ async function runConversationCompaction(conv, { silent = false, signal = null }
     conv.compactedSummary = res.summary;
     conv.compactedUpToTurnId = res.upToTurnId;
     conv.updated = new Date().toISOString();
-    await persistAiConversationState(conv, `Compact context (${packed.compactionCandidates.length} turns): ${conv.title}`).catch(() => {});
+    await persistAiConversationState(
+      conv,
+      `Compact context (${packed.compactionCandidates.length} turns): ${conv.title}`,
+      [],
+      { metadataOnly: true }
+    ).catch(() => {});
     if (!silent) {
       toast(`Compacted ${packed.compactionCandidates.length} older turns — full history kept safe in GitHub.`, 'ok');
       renderAll();
@@ -6225,7 +6256,7 @@ async function openContextInspectorModal(conv) {
     conv.compactedSummary = '';
     conv.compactedUpToTurnId = '';
     closeModal();
-    await persistAiConversationState(conv, `Clear compaction: ${conv.title}`).catch(() => {});
+    await persistAiConversationState(conv, `Clear compaction: ${conv.title}`, [], { metadataOnly: true }).catch(() => {});
     toast('Cleared compacted summary — full recent window restored.', 'ok');
     renderAll();
   });
@@ -6334,7 +6365,15 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
   }
 
   await ensureChatLoaded(conv.id);
-  const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [], markdown: '', meta: conv };
+  const loaded = state.aiRepo.loadedTranscripts[conv.id];
+  if (
+    !loaded ||
+    loaded.loadFailed ||
+    (Number(conv.turnCount) > 0 && (!Array.isArray(loaded.turns) || loaded.turns.length === 0))
+  ) {
+    toast('Could not load existing transcript from GitHub — tap Refresh before sending to prevent overwriting history.', 'err');
+    return;
+  }
   const historyBeforeSend = [...(loaded.turns || [])];
   const nowIso = new Date().toISOString();
 
@@ -6352,10 +6391,11 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
     }
   }
 
-  // Append user turn immediately
+  // Append user turn immediately (tagged source: 'web' for safe bidirectional PC sync)
   const userTurn = {
     id: `turn_${historyBeforeSend.length + 1}`,
     role: 'user',
+    source: 'web',
     timestamp: nowIso,
     text: text || '(Image attachment)',
     attachments: attNames,
@@ -6431,8 +6471,10 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
     token: state.settings.token || '',
     signal: abortCtrl.signal,
     fileCache: new Map(),
+    deletedPaths: new Set(),
     onCodeEdits: async (effect) => {
       conv.branch = effect.branch;
+      toolCtx.activePreviewBranch = effect.branch;
       if (effect.prUrl) conv.prUrl = effect.prUrl;
       conv.status = 'active';
     },
@@ -6509,7 +6551,11 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
       maxRounds: 25,
       signal: abortCtrl.signal,
       onToolExecute: (name, args, hooks) =>
-        executeAiTool(name, args, { ...toolCtx, onStatusUpdate: hooks?.onStatusUpdate }),
+        executeAiTool(name, args, {
+          ...toolCtx,
+          activePreviewBranch: conv.branch || toolCtx.activePreviewBranch || '',
+          onStatusUpdate: hooks?.onStatusUpdate,
+        }),
       onStreamUpdate: ({ text: sText, thinking: sThink, toolCalls: sTools, statusLabel, promptTokens, costUsd }) => {
         comp.streamText = sText;
         comp.streamThinking = sThink;
@@ -6524,6 +6570,7 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
     const assistantTurn = {
       id: `turn_${loaded.turns.length + 1}`,
       role: 'assistant',
+      source: 'web',
       timestamp: new Date().toISOString(),
       model: result.model || selectedModel,
       text: result.text,
@@ -6811,7 +6858,7 @@ function renderFullChatsView(container) {
       if (activeFileObj) {
         const isImg = /\.(png|jpe?g|webp|gif)$/i.test(activeFileObj.name);
         const isHtml = /\.html?$/i.test(activeFileObj.name);
-        const isCode = /\.(m?js|cjs|ts|tsx|jsx|json|css|ps1|sh|py|ya?ml|sql|txt)$/i.test(activeFileObj.name);
+        const isCode = /\.(m?js|cjs|ts|tsx|jsx|json|css|svg|ps1|sh|py|ya?ml|sql|txt)$/i.test(activeFileObj.name);
 
         if (isImg) {
           const cachedImg = state.aiRepo.loadedImages[activeFileObj.path];
@@ -9096,9 +9143,11 @@ function renderTapDeckPullSelector(card, snap, selectedSpaceId, includeAllInbox)
     closeModal();
 
     if (mode === 'chat') {
-      for (const it of chosen) {
+      const baseTs = Date.now();
+      for (let i = 0; i < chosen.length; i++) {
+        const it = chosen[i];
         const entry = {
-          id: `chat_${todayKey().replace(/-/g, '')}_${Date.now().toString(36).slice(-4)}`,
+          id: `chat_${todayKey().replace(/-/g, '')}_${(baseTs + i).toString(36).slice(-5)}`,
           title: it.title,
           project: targetProject || 'general',
           status: 'draft',
@@ -9210,13 +9259,13 @@ async function openPushToTapDeckModal(item) {
 // Settings Modal (GitHub | TapDeck Bridge | Automation & Runner)
 // ============================================================================
 function openSettingsModal(initialTab = 'github') {
-  const s = state.settings;
-  const tdSess = state.tapdeckSession;
   let activeTab = initialTab;
 
   const card = openModal('');
 
   const renderSettingsBody = () => {
+    const s = state.settings;
+    const tdSess = state.tapdeckSession;
     card.innerHTML = `
       <div class="modal-header">
         <h3>Settings</h3>
@@ -9671,6 +9720,8 @@ function setView(view) {
   document.getElementById('mobileSheetScrim')?.classList.add('hidden');
   closeGlobalPopover();
   closeMobileSidebar();
+  const mainEl = document.getElementById('mainView');
+  if (mainEl) mainEl.scrollTop = 0;
   renderAll();
 }
 

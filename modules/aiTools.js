@@ -264,6 +264,9 @@ function getFileCache(ctx) {
 }
 
 async function readBoundFileCached(ctx, safePath) {
+  if (ctx.deletedPaths && ctx.deletedPaths.has(safePath)) {
+    throw new Error(`File "${safePath}" was deleted on preview branch ${ctx.activePreviewBranch || ctx.previewBranch}.`);
+  }
   const cache = getFileCache(ctx);
   const tryBranches = ctx.activePreviewBranch
     ? [ctx.activePreviewBranch, ctx.boundBranch || 'main']
@@ -789,11 +792,16 @@ export async function executeAiTool(toolName, rawArgs, ctx) {
     });
 
     const cache = getFileCache(ctx);
+    const boundBr = ctx.boundBranch || 'main';
     for (const sf of safeFiles) {
       cache.set(`${previewBranch}:${sf.path}`, sf.content);
+      ctx.deletedPaths?.delete(sf.path);
     }
     for (const sd of safeDeletes) {
       cache.delete(`${previewBranch}:${sd}`);
+      cache.delete(`${boundBr}:${sd}`);
+      if (!ctx.deletedPaths) ctx.deletedPaths = new Set();
+      ctx.deletedPaths.add(sd);
     }
 
     let prInfo = null;
