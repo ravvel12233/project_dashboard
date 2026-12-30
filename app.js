@@ -16,6 +16,7 @@ import {
   writeBinaryRepoFile,
   writeRepoFile,
 } from './modules/githubApi.js';
+import { seedNewRepoGlobalRules, syncGlobalRulesToActiveRepos } from './modules/globalRulesSync.js';
 import { executeAiTool, getAiToolDefinitions } from './modules/aiTools.js';
 import {
   OPENROUTER_MODELS,
@@ -3341,6 +3342,7 @@ function renderProjectsView(container) {
         <input type="search" id="projectSearchInput" class="glass-input" style="width:210px;" placeholder="Search repositories&hellip;" aria-label="Search repositories" autocomplete="off" autocorrect="off" spellcheck="false" value="${escapeHtml(
           state.projectFilter.query
         )}" />
+        <button type="button" class="btn btn-ghost btn-sm" id="projectsSyncRulesBtn" title="Sync Global Rules from ai-conversations-UI into active repos (preserves project-specific rules; skips TapDeck)">Sync Rules</button>
         <button type="button" class="btn btn-primary btn-sm" id="projectsNewBtn">+&nbsp;New Project</button>
       </div>
     </div>
@@ -3381,9 +3383,60 @@ function renderProjectsView(container) {
     bindProjectCardEvents(gridHost);
   });
 
+  container.querySelector('#projectsSyncRulesBtn')?.addEventListener('click', (e) => {
+    handleSyncGlobalRulesClick(e.currentTarget);
+  });
+
   container.querySelector('#projectsNewBtn')?.addEventListener('click', () => openNewProjectModal());
 
   bindProjectCardEvents(gridHost || container);
+}
+
+async function handleSyncGlobalRulesClick(btnEl) {
+  if (!state.settings.token) {
+    toast('Add your GitHub PAT in Settings first to sync Global Rules.', 'err');
+    openSettingsModal('github');
+    return;
+  }
+  if (btnEl?.disabled) return;
+  const origLabel = btnEl ? btnEl.textContent : 'Sync Rules';
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = 'Syncing…';
+  }
+  try {
+    const cfg = getAiRepoConfig();
+    const res = await syncGlobalRulesToActiveRepos({
+      projects: state.projectsData?.projects || [],
+      liveRepos: state.liveRepos || [],
+      aiOwner: cfg.owner,
+      aiRepo: cfg.repo,
+      aiBranch: cfg.branch,
+      token: state.settings.token,
+      onProgress: ({ current, total }) => {
+        if (btnEl) btnEl.textContent = `Syncing (${current}/${total})…`;
+      },
+    });
+    const parts = [];
+    if (res.updated.length) parts.push(`${res.updated.length} updated`);
+    if (res.unchanged.length) parts.push(`${res.unchanged.length} up to date`);
+    if (res.skipped.length) parts.push(`${res.skipped.length} skipped`);
+    if (res.errors.length) parts.push(`${res.errors.length} failed`);
+    const summary = parts.join(', ') || 'no active repos found';
+    if (res.errors.length) {
+      const firstErr = res.errors[0];
+      toast(`Global Rules sync: ${summary} (${firstErr.repo}: ${firstErr.message})`, 'err');
+    } else {
+      toast(`Global Rules synced: ${summary}.`);
+    }
+  } catch (err) {
+    toast(`Global Rules sync failed: ${err.message || err}`, 'err');
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = origLabel;
+    }
+  }
 }
 
 function bindProjectCardEvents(container) {
@@ -6282,6 +6335,24 @@ async function approveProposedNewProject(conv, proposal) {
       autoInit: true,
       token: state.settings.token,
     });
+    const cfg = getAiRepoConfig();
+    try {
+      const [repoOwner, repoName] = String(created.fullName || '').split('/');
+      if (repoOwner && repoName) {
+        await seedNewRepoGlobalRules({
+          owner: repoOwner,
+          repo: repoName,
+          branch: created.defaultBranch || 'main',
+          title: created.name,
+          aiOwner: cfg.owner,
+          aiRepo: cfg.repo,
+          aiBranch: cfg.branch,
+          token: state.settings.token,
+        });
+      }
+    } catch (seedErr) {
+      console.warn('Global rules seed skipped:', seedErr);
+    }
     state.liveRepos = [created, ...(state.liveRepos || []).filter((r) => r.id.toLowerCase() !== created.id.toLowerCase())];
     upsertProjectEntry({
       id: created.id,
@@ -6295,7 +6366,6 @@ async function approveProposedNewProject(conv, proposal) {
     });
     await saveProjects(`Add new project ${created.name} via AI conversation`);
 
-    const cfg = getAiRepoConfig();
     const newProjEntry = {
       id: created.name,
       name: created.name,
@@ -8968,6 +9038,29 @@ function openQuickCaptureModal({ mode = 'task', existing = null } = {}) {
             token: state.settings.token,
           });
 
+          let seededRules = false;
+          let seedWarning = '';
+          try {
+            const cfg = getAiRepoConfig();
+            const [repoOwner, repoName] = String(created.fullName || '').split('/');
+            if (repoOwner && repoName) {
+              const seedRes = await seedNewRepoGlobalRules({
+                owner: repoOwner,
+                repo: repoName,
+                branch: created.defaultBranch || 'main',
+                title: draft.projTitle.trim() || created.name,
+                aiOwner: cfg.owner,
+                aiRepo: cfg.repo,
+                aiBranch: cfg.branch,
+                token: state.settings.token,
+              });
+              seededRules = Boolean(seedRes?.ok && !seedRes?.skipped);
+            }
+          } catch (seedErr) {
+            seedWarning = seedErr?.message || 'could not seed global rules';
+            console.warn('Global rules seed skipped:', seedErr);
+          }
+
           state.liveRepos = [
             created,
             ...(state.liveRepos || []).filter((r) => r.name.toLowerCase() !== created.name.toLowerCase()),
@@ -8994,7 +9087,13 @@ function openQuickCaptureModal({ mode = 'task', existing = null } = {}) {
 
           closeModal();
           setView('projects');
-          toast(`Created GitHub repo ${created.fullName}!`);
+          toast(
+            seededRules
+              ? `Created ${created.fullName} + seeded Global Rules!`
+              : seedWarning
+                ? `Created ${created.fullName} (Global Rules seed skipped: ${seedWarning})`
+                : `Created GitHub repo ${created.fullName}!`
+          );
           await saveProjects(`Add newly created GitHub project: ${created.name}`);
         } catch (err) {
           draft.projBusy = false;
