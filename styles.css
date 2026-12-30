@@ -3790,9 +3790,9 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   }
   .tasks-controls-right {
     width: 100%;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 6px;
   }
   .tasks-controls-right::-webkit-scrollbar { display: none; }
   .tasks-content-body { padding: 0; }

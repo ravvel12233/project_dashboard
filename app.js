@@ -1391,9 +1391,8 @@ function openProjectStatusMenu(anchorEl, projectId) {
 }
 
 function deriveTaskBasedProjectStatus(projectId) {
-  const key = String(projectId || '').toLowerCase();
-  const tasks = (state.tasksDoc.items || []).filter(
-    (t) => String(t.projectId || '').toLowerCase() === key
+  const tasks = (state.tasksDoc.items || []).filter((t) =>
+    doesProjectMatch(t.projectId, projectId)
   );
   if (!tasks.length) return '';
   const openTasks = tasks.filter((t) => !t.done);
@@ -1572,7 +1571,7 @@ function getTaskProjectOptions() {
 
 function getOpenTaskCountForProject(projectId) {
   return (state.tasksDoc.items || []).filter(
-    (t) => !t.done && String(t.projectId || '').toLowerCase() === String(projectId || '').toLowerCase()
+    (t) => !t.done && doesProjectMatch(t.projectId, projectId)
   ).length;
 }
 
@@ -2047,12 +2046,31 @@ async function loadAiRepoAttachmentImage(repoPath) {
   return promise;
 }
 
+function mergeHydratedAiMeta(target, meta) {
+  if (!target || !meta) return;
+  if (meta.compactedSummary) target.compactedSummary = meta.compactedSummary;
+  if (meta.compactedUpToTurnId) target.compactedUpToTurnId = meta.compactedUpToTurnId;
+  if (Number.isFinite(Number(meta.totalCostUsd))) target.totalCostUsd = Number(meta.totalCostUsd);
+  if (Number.isFinite(Number(meta.lastPromptTokens))) target.lastPromptTokens = Number(meta.lastPromptTokens);
+  if (meta.branch && !target.branch) target.branch = meta.branch;
+  if (meta.prUrl && !target.prUrl) target.prUrl = meta.prUrl;
+  if (meta.sourceLogFile) target.sourceLogFile = meta.sourceLogFile;
+  if (Number.isFinite(Number(meta.sourceLogMtimeMs))) target.sourceLogMtimeMs = Number(meta.sourceLogMtimeMs);
+  if (Number.isFinite(Number(meta.sourceLogSize))) target.sourceLogSize = Number(meta.sourceLogSize);
+}
+
 async function ensureChatLoaded(chatId) {
   const entry = (state.chatsIndexDoc.chats || []).find((c) => c.id === chatId);
   if (!entry) return;
+  const aiRepoEntry = (state.aiRepo.conversations || []).find((c) => c.id === chatId) || null;
 
   if (entry.repoSource === 'ai-repo') {
-    if (state.aiRepo.loadedTranscripts[entry.id]) return;
+    const cachedTranscript = state.aiRepo.loadedTranscripts[entry.id];
+    if (cachedTranscript) {
+      mergeHydratedAiMeta(entry, cachedTranscript.meta);
+      if (aiRepoEntry) mergeHydratedAiMeta(aiRepoEntry, cachedTranscript.meta);
+      return;
+    }
     const cfg = getAiRepoConfig();
     let turns = [];
     let markdown = '';
@@ -2083,15 +2101,8 @@ async function ensureChatLoaded(chatId) {
       if (metaRes?.content) {
         try {
           const parsedMeta = JSON.parse(metaRes.content);
-          if (parsedMeta.compactedSummary) entry.compactedSummary = parsedMeta.compactedSummary;
-          if (parsedMeta.compactedUpToTurnId) entry.compactedUpToTurnId = parsedMeta.compactedUpToTurnId;
-          if (Number.isFinite(Number(parsedMeta.totalCostUsd))) entry.totalCostUsd = Number(parsedMeta.totalCostUsd);
-          if (Number.isFinite(Number(parsedMeta.lastPromptTokens))) entry.lastPromptTokens = Number(parsedMeta.lastPromptTokens);
-          if (parsedMeta.branch && !entry.branch) entry.branch = parsedMeta.branch;
-          if (parsedMeta.prUrl && !entry.prUrl) entry.prUrl = parsedMeta.prUrl;
-          if (parsedMeta.sourceLogFile) entry.sourceLogFile = parsedMeta.sourceLogFile;
-          if (Number.isFinite(Number(parsedMeta.sourceLogMtimeMs))) entry.sourceLogMtimeMs = Number(parsedMeta.sourceLogMtimeMs);
-          if (Number.isFinite(Number(parsedMeta.sourceLogSize))) entry.sourceLogSize = Number(parsedMeta.sourceLogSize);
+          mergeHydratedAiMeta(entry, parsedMeta);
+          if (aiRepoEntry) mergeHydratedAiMeta(aiRepoEntry, parsedMeta);
         } catch {
           // ignore malformed meta
         }
@@ -2216,8 +2227,11 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
     const markdownPath = `${folderPath}/conversation.md`;
 
     const existingLoaded = state.aiRepo.loadedTranscripts[entry.id];
-    let turns = existingLoaded?.turns ? [...existingLoaded.turns] : [];
-    if (isNew || turns.length === 0) {
+    const hasLoadedTurns = Boolean(existingLoaded && Array.isArray(existingLoaded.turns));
+    let turns = hasLoadedTurns ? [...existingLoaded.turns] : [];
+    const preserveRemoteTranscript =
+      !isNew && (!hasLoadedTurns || (Number(entry.turnCount) > 0 && turns.length === 0));
+    if (isNew || (!preserveRemoteTranscript && turns.length === 0)) {
       if (String(markdownBody || '').trim()) {
         turns = [
           {
@@ -2231,13 +2245,18 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
       }
     }
 
+    const resolvedRepo =
+      projId === '_general'
+        ? ''
+        : existingAiProj?.repo || linkedProj?.repo || `${cfg.owner}/${projId}`;
     const updatedConv = normalizeAiConvEntry({
+      ...(existingLoaded?.meta || {}),
       ...entry,
       slug,
       project: projId,
-      repo: entry.repo || linkedProj?.repo || (projId === '_general' ? '' : `${cfg.owner}/${projId}`),
+      repo: resolvedRepo,
       model: entry.model || state.settings.defaultAiModel || 'google/gemini-2.5-flash',
-      turnCount: turns.length,
+      turnCount: preserveRemoteTranscript ? Number(entry.turnCount) || turns.length : turns.length,
       created: entry.created || nowIso,
       updated: nowIso,
       folderPath,
@@ -2245,6 +2264,7 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
       transcriptPath,
       markdownPath,
     });
+    if (existingLoaded?.meta) mergeHydratedAiMeta(updatedConv, existingLoaded.meta);
 
     // Ensure project entry exists in state.aiRepo.projects
     const filesToCommit = [];
@@ -2300,19 +2320,26 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
     else state.aiRepo.conversations = [updatedConv, ...(state.aiRepo.conversations || [])];
     syncChatsIndexFromAiRepo();
 
-    const jsonlStr = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
-    const mdStr =
-      turns.length > 0 ? renderTurnsToMarkdownMirror(updatedConv, turns) : `# ${updatedConv.title}\n\n${markdownBody || ''}\n`;
-    const metaPayload = buildAiMetaPayload(updatedConv, turns.length, updatedConv.updated);
+    const effectiveTurnCount = preserveRemoteTranscript ? Number(updatedConv.turnCount) || turns.length : turns.length;
+    const metaPayload = buildAiMetaPayload(updatedConv, effectiveTurnCount, updatedConv.updated);
 
-    state.aiRepo.loadedTranscripts[updatedConv.id] = { turns, markdown: mdStr, meta: updatedConv };
-    state.chatBodies[updatedConv.path] = { raw: mdStr, meta: updatedConv, body: mdStr };
+    if (!preserveRemoteTranscript) {
+      const jsonlStr = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
+      const mdStr =
+        turns.length > 0 ? renderTurnsToMarkdownMirror(updatedConv, turns) : `# ${updatedConv.title}\n\n${markdownBody || ''}\n`;
+      state.aiRepo.loadedTranscripts[updatedConv.id] = { turns, markdown: mdStr, meta: updatedConv };
+      state.chatBodies[updatedConv.path] = { raw: mdStr, meta: updatedConv, body: mdStr };
+      filesToCommit.push(
+        { path: transcriptPath, content: jsonlStr },
+        { path: markdownPath, content: mdStr }
+      );
+    } else if (existingLoaded) {
+      existingLoaded.meta = updatedConv;
+    }
 
     const indexJsonStr = JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n';
     filesToCommit.push(
       { path: metaPath, content: JSON.stringify(metaPayload, null, 2) + '\n' },
-      { path: transcriptPath, content: jsonlStr },
-      { path: markdownPath, content: mdStr },
       { path: 'index.json', content: indexJsonStr }
     );
     if (isNew) {
@@ -2655,7 +2682,7 @@ function renderAll() {
 function renderHomeView(container) {
   const projects = getMergedProjects();
   const allItems = (state.tasksDoc.items || []).filter(
-    (t) => !state.scopeProjectId || String(t.projectId || '').toLowerCase() === state.scopeProjectId.toLowerCase()
+    (t) => !state.scopeProjectId || doesProjectMatch(t.projectId, state.scopeProjectId)
   );
   const totalCount = allItems.length;
   const openItems = allItems.filter((t) => !t.done);
@@ -2672,7 +2699,7 @@ function renderHomeView(container) {
   const scheduled = openItems.filter((t) => Boolean(t.dateKey));
   const overdueCount = openItems.filter(isOverdue).length;
   const chats = (state.chatsIndexDoc.chats || []).filter(
-    (c) => !state.scopeProjectId || String(c.project || '').toLowerCase() === state.scopeProjectId.toLowerCase()
+    (c) => !state.scopeProjectId || doesProjectMatch(c.project, state.scopeProjectId, c.repo)
   );
 
   const pinnedProjects = projects.filter((p) => p.pinned).slice(0, 6);
@@ -4008,7 +4035,7 @@ function getFilteredSortedTasks() {
   const q = String(f.query || '').trim().toLowerCase();
 
   const filtered = all.filter((t) => {
-    if (state.scopeProjectId && String(t.projectId || '').toLowerCase() !== state.scopeProjectId.toLowerCase()) {
+    if (state.scopeProjectId && !doesProjectMatch(t.projectId, state.scopeProjectId)) {
       return false;
     }
     if (f.status === 'active' && t.done) return false;
@@ -5658,7 +5685,7 @@ async function mergeConversationBranchToMain(conv) {
     conv.status = 'executed';
     conv.updated = new Date().toISOString();
     delete state.aiRepo.branchVerify[conv.id];
-    await persistAiConversationState(conv, `Mark merged: ${mergedBranch}`);
+    await persistAiConversationState(conv, `Mark merged: ${mergedBranch}`, [], { metadataOnly: true });
     renderAll();
     boostDeployWatch(120000, 2000);
     toast(`Merged ${mergedBranch} into ${baseBranch} — watching live deploy!`, 'ok');
@@ -5667,16 +5694,36 @@ async function mergeConversationBranchToMain(conv) {
   }
 }
 
-async function persistAiConversationState(conv, commitMessage, extraFiles = []) {
+async function persistAiConversationState(
+  conv,
+  commitMessage,
+  extraFiles = [],
+  { metadataOnly = false } = {}
+) {
   const cfg = getAiRepoConfig();
-  const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [], markdown: '', meta: conv };
-  const turns = loaded.turns || [];
-  const mdStr = renderTurnsToMarkdownMirror(conv, turns);
-  const jsonlStr = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
+  // Ensure hydrated meta.json fields are loaded before writing back to GitHub
+  if (conv.repoSource === 'ai-repo' && !state.aiRepo.loadedTranscripts[conv.id]) {
+    await ensureChatLoaded(conv.id);
+  }
+  const loaded = state.aiRepo.loadedTranscripts[conv.id];
+  if (loaded?.meta) {
+    mergeHydratedAiMeta(conv, loaded.meta);
+  }
+  const hasLoadedTranscript = Boolean(loaded && Array.isArray(loaded.turns));
+  const turns = hasLoadedTranscript ? loaded.turns : [];
+  const wouldWipeTranscript =
+    !hasLoadedTranscript || (Number(conv.turnCount) > 0 && turns.length === 0);
+  const skipTranscriptFiles = metadataOnly || wouldWipeTranscript;
+  const effectiveTurnCount = skipTranscriptFiles ? Number(conv.turnCount) || turns.length : turns.length;
   const nowIso = conv.updated || new Date().toISOString();
 
-  state.aiRepo.loadedTranscripts[conv.id] = { turns, markdown: mdStr, meta: conv };
-  state.chatBodies[conv.path] = { raw: mdStr, meta: conv, body: mdStr };
+  if (!skipTranscriptFiles) {
+    const mdStr = renderTurnsToMarkdownMirror(conv, turns);
+    state.aiRepo.loadedTranscripts[conv.id] = { turns, markdown: mdStr, meta: conv };
+    state.chatBodies[conv.path] = { raw: mdStr, meta: conv, body: mdStr };
+  } else if (loaded) {
+    loaded.meta = conv;
+  }
 
   const idx = (state.aiRepo.conversations || []).findIndex((c) => c.id === conv.id);
   if (idx >= 0) state.aiRepo.conversations[idx] = conv;
@@ -5688,19 +5735,26 @@ async function persistAiConversationState(conv, commitMessage, extraFiles = []) 
     return false;
   }
 
-  const metaPayload = buildAiMetaPayload(conv, turns.length, nowIso);
+  const metaPayload = buildAiMetaPayload(conv, effectiveTurnCount, nowIso);
+  const files = [...extraFiles];
+  if (!skipTranscriptFiles) {
+    const mdStr = renderTurnsToMarkdownMirror(conv, turns);
+    const jsonlStr = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
+    files.push(
+      { path: conv.transcriptPath || `${conv.folderPath}/transcript.jsonl`, content: jsonlStr },
+      { path: conv.markdownPath || `${conv.folderPath}/conversation.md`, content: mdStr }
+    );
+  }
+  files.push(
+    { path: conv.metaPath || `${conv.folderPath}/meta.json`, content: JSON.stringify(metaPayload, null, 2) + '\n' },
+    { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' }
+  );
 
   await commitMultipleFiles({
     owner: cfg.owner,
     repo: cfg.repo,
     branch: cfg.branch,
-    files: [
-      ...extraFiles,
-      { path: conv.transcriptPath || `${conv.folderPath}/transcript.jsonl`, content: jsonlStr },
-      { path: conv.markdownPath || `${conv.folderPath}/conversation.md`, content: mdStr },
-      { path: conv.metaPath || `${conv.folderPath}/meta.json`, content: JSON.stringify(metaPayload, null, 2) + '\n' },
-      { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
-    ],
+    files,
     message: commitMessage || `Update AI conversation: ${conv.title}`,
     token: cfg.token,
   });
@@ -6065,8 +6119,8 @@ async function openContextInspectorModal(conv) {
   const modelMeta = getModelMeta(activeModel);
   const loaded = state.aiRepo.loadedTranscripts[conv.id] || { turns: [] };
   const grouped = getAiProjectsGrouped();
-  const projectMeta = grouped.all.find(
-    (p) => String(p.id || '').toLowerCase() === String(conv.project || '').toLowerCase()
+  const projectMeta = grouped.all.find((p) =>
+    doesProjectMatch(p.id, conv.project, p.repo, conv.repo)
   );
 
   const detailed = await buildAiSystemPromptDetailed({
@@ -6359,8 +6413,8 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
 
   const { owner: boundOwner, repo: boundRepo, branch: boundBranch } = getBoundRepoOwnerAndName(conv);
   const grouped = getAiProjectsGrouped();
-  const projectMeta = grouped.all.find(
-    (p) => String(p.id || '').toLowerCase() === String(conv.project || '').toLowerCase()
+  const projectMeta = grouped.all.find((p) =>
+    doesProjectMatch(p.id, conv.project, p.repo, conv.repo)
   );
   const protectedLock = isRepoProtected(conv.project) || isRepoProtected(conv.repo);
   const toolCtx = {
@@ -6647,7 +6701,7 @@ function renderFullChatsView(container) {
   }
 
   const selectedProjMeta = selected
-    ? groupedProjects.all.find((p) => String(p.id || '').toLowerCase() === String(selected.project || '').toLowerCase()) || null
+    ? groupedProjects.all.find((p) => doesProjectMatch(p.id, selected.project, p.repo, selected.repo)) || null
     : null;
   const isSelectedProtected = selected ? isRepoProtected(selected.project) || isRepoProtected(selected.repo) : false;
 
@@ -6665,7 +6719,7 @@ function renderFullChatsView(container) {
   const verifyInfo = selected?.branch ? state.aiRepo.branchVerify[selected.id] || null : null;
 
   const renderProjectRow = (p) => {
-    const isAct = activeProjFilter.toLowerCase() === String(p.id || '').toLowerCase();
+    const isAct = Boolean(activeProjFilter) && doesProjectMatch(activeProjFilter, p.id, '', p.repo);
     const stMeta = p.id === '_general' ? { color: '#94a3b8' } : getProjectStatusMeta(p.id);
     return `
       <div class="ai-proj-row ${isAct ? 'active' : ''}" role="button" tabindex="0" data-ai-proj-filter="${escapeHtml(p.id)}">
@@ -7382,7 +7436,12 @@ function renderFullChatsView(container) {
         if (action === 'pin') {
           selected.pinned = !selected.pinned;
           renderAll();
-          await persistAiConversationState(selected, `${selected.pinned ? 'Pin' : 'Unpin'} conversation: ${selected.title}`).catch(() => {});
+          await persistAiConversationState(
+            selected,
+            `${selected.pinned ? 'Pin' : 'Unpin'} conversation: ${selected.title}`,
+            [],
+            { metadataOnly: true }
+          ).catch(() => {});
         } else if (action === 'copy') {
           await ensureChatLoaded(selected.id);
           const prompt = buildExecutionPromptForChat(selected, state.chatBodies[selected.path]?.body || '');
@@ -7412,7 +7471,12 @@ function renderFullChatsView(container) {
   container.querySelector('#pinSelectedChatBtn')?.addEventListener('click', async () => {
     selected.pinned = !selected.pinned;
     renderAll();
-    await persistAiConversationState(selected, `${selected.pinned ? 'Pin' : 'Unpin'} conversation: ${selected.title}`).catch(() => {});
+    await persistAiConversationState(
+      selected,
+      `${selected.pinned ? 'Pin' : 'Unpin'} conversation: ${selected.title}`,
+      [],
+      { metadataOnly: true }
+    ).catch(() => {});
   });
   container.querySelector('#editSelectedChatBtn')?.addEventListener('click', async () => {
     await ensureChatLoaded(selected.id);
@@ -8754,8 +8818,9 @@ function openChatEditorModal(existing, defaultProjectId = '') {
         <input type="text" class="glass-input" name="title" required value="${escapeHtml(c.title || '')}" placeholder="e.g. Auth refactor plan" />
       </div>
       <div class="form-field">
-        <label>Project Folder (Derived from Repos)</label>
-        <select class="glass-select" name="project">
+        <label>${isEdit && existing?.folderPath ? 'Project Folder (Fixed after creation)' : 'Project Folder (Derived from Repos)'}</label>
+        ${isEdit && existing?.folderPath ? `<input type="hidden" name="project" value="${escapeHtml(c.project || '_general')}" />` : ''}
+        <select class="glass-select" name="${isEdit && existing?.folderPath ? 'project_locked' : 'project'}" ${isEdit && existing?.folderPath ? 'disabled' : ''}>
           <option value="_general" ${c.project === '_general' || c.project === 'general' ? 'selected' : ''}>General (Unlinked)</option>
           ${allProjects
             .filter((p) => p.id !== '_general')

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'project-dashboard-v30';
+const CACHE_NAME = 'project-dashboard-v31';
 const CORE_ASSETS = [
   './',
   './index.html',
