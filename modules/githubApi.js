@@ -181,7 +181,9 @@ export async function writeRepoFile({ owner, repo, branch = 'main', path, conten
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.message || `GitHub commit failed (${res.status})`);
+    const e = new Error(err.message || `GitHub commit failed (${res.status})`);
+    e.status = res.status;
+    throw e;
   }
   const data = await res.json();
   return {

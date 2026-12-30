@@ -1592,6 +1592,13 @@ async function loadAllData(forceRefreshRepos = false) {
     state.projectsDoc = JSON.parse(projRes.content);
     state.tasksDoc = JSON.parse(taskRes.content);
     state.chatsIndexDoc = JSON.parse(chatIdxRes.content);
+    state.tasksLoadedAt = Date.now();
+    state.fileShas = {
+      ...(state.fileShas || {}),
+      'data/projects.json': projRes.sha || null,
+      'data/tasks.json': taskRes.sha || null,
+      'data/chats/index.json': chatIdxRes.sha || null,
+    };
 
     // If working locally without a token and local drafts exist, overlay them cleanly
     const drafts = loadLocalDrafts();
@@ -2164,22 +2171,46 @@ async function ensureChatLoaded(chatId) {
   }
 }
 
-async function persistDataFile(path, contentString, commitMessage) {
+async function persistDataFile(path, contentString, commitMessage, mergeOnConflict = null) {
   const { owner, repo, branch, token } = state.settings;
   if (token) {
     state.syncStatus = 'saving';
     state.syncMessage = 'Syncing...';
     updateSyncIndicators();
+    state.fileShas = state.fileShas || {};
     try {
-      await writeRepoFile({
-        owner,
-        repo,
-        branch,
-        path,
-        content: contentString,
-        message: commitMessage,
-        token,
-      });
+      let res;
+      try {
+        res = await writeRepoFile({
+          owner,
+          repo,
+          branch,
+          path,
+          content: contentString,
+          message: commitMessage,
+          token,
+          sha: state.fileShas[path] || null,
+        });
+      } catch (firstErr) {
+        if (firstErr?.status === 409 && typeof mergeOnConflict === 'function') {
+          const remote = await readRepoFile({ owner, repo, branch, path, token, preferStatic: false });
+          const mergedContent = mergeOnConflict(JSON.parse(remote.content));
+          res = await writeRepoFile({
+            owner,
+            repo,
+            branch,
+            path,
+            content: mergedContent,
+            message: commitMessage,
+            token,
+            sha: remote.sha || null,
+          });
+          toast(`Merged newer remote changes & committed ${path}`, 'ok');
+        } else {
+          throw firstErr;
+        }
+      }
+      if (res?.sha) state.fileShas[path] = res.sha;
       state.syncStatus = 'connected';
       state.syncMessage = `${owner}/${repo}`;
       state.hasUnsyncedLocalDrafts = false;
@@ -2208,12 +2239,48 @@ async function persistDataFile(path, contentString, commitMessage) {
 
 async function saveTasks(commitMessage = 'Update work tasks via Project Dashboard') {
   state.tasksDoc.updatedAt = Date.now();
-  return persistDataFile('data/tasks.json', JSON.stringify(state.tasksDoc, null, 2) + '\n', commitMessage);
+  return persistDataFile(
+    'data/tasks.json',
+    JSON.stringify(state.tasksDoc, null, 2) + '\n',
+    commitMessage,
+    (remoteDoc) => {
+      const localMap = new Map((state.tasksDoc.items || []).map((it) => [it.id, it]));
+      const merged = [...(state.tasksDoc.items || [])];
+      for (const rItem of remoteDoc?.items || []) {
+        const lItem = localMap.get(rItem.id);
+        if (!lItem) {
+          // Preserve tasks newly created on another device
+          if ((rItem.createdAt || 0) > (state.tasksLoadedAt || 0)) merged.push(rItem);
+        } else if ((rItem.updatedAt || 0) > (lItem.updatedAt || 0)) {
+          const idx = merged.findIndex((x) => x.id === rItem.id);
+          if (idx >= 0) merged[idx] = rItem;
+        }
+      }
+      state.tasksDoc.items = merged;
+      state.tasksDoc.updatedAt = Date.now();
+      return JSON.stringify(state.tasksDoc, null, 2) + '\n';
+    }
+  );
 }
 
 async function saveProjects(commitMessage = 'Update projects metadata via Project Dashboard') {
   state.projectsDoc.updatedAt = Date.now();
-  return persistDataFile('data/projects.json', JSON.stringify(state.projectsDoc, null, 2) + '\n', commitMessage);
+  return persistDataFile(
+    'data/projects.json',
+    JSON.stringify(state.projectsDoc, null, 2) + '\n',
+    commitMessage,
+    (remoteDoc) => {
+      const localById = new Map((state.projectsDoc.projects || []).map((p) => [String(p.id || p.name).toLowerCase(), p]));
+      const merged = [...(state.projectsDoc.projects || [])];
+      for (const rp of remoteDoc?.projects || []) {
+        const k = String(rp.id || rp.name || '').toLowerCase();
+        if (k && !localById.has(k)) merged.push(rp);
+      }
+      state.projectsDoc.projects = merged;
+      state.projectsDoc.updatedAt = Date.now();
+      return JSON.stringify(state.projectsDoc, null, 2) + '\n';
+    }
+  );
 }
 
 async function saveChatFile(entry, markdownBody, isNew = false) {
@@ -2246,6 +2313,7 @@ async function saveChatFile(entry, markdownBody, isNew = false) {
           {
             id: 'turn_1',
             role: 'user',
+            source: 'web',
             timestamp: nowIso,
             text: String(markdownBody).trim(),
             attachments: [],
@@ -5796,8 +5864,10 @@ async function promoteArtifactToProjectMaterials(conv, artifact) {
   }
   const projId = conv.project || '_general';
   const targetPath = `projects/${projId}/_materials/${artifact.name}`;
-  let projObj = (state.aiRepo.projects || []).find((p) => String(p.id || '').toLowerCase() === projId.toLowerCase());
+  let projObj = (state.aiRepo.projects || []).find((p) => doesProjectMatch(p.id, projId, p.repo, conv.repo));
+  let createdProjMeta = false;
   if (!projObj) {
+    createdProjMeta = true;
     projObj = {
       id: projId,
       name: projId,
@@ -5820,14 +5890,33 @@ async function promoteArtifactToProjectMaterials(conv, artifact) {
   const cfg = getAiRepoConfig();
   if (cfg.token) {
     try {
+      const commitFiles = [
+        { path: targetPath, content },
+        { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
+      ];
+      if (createdProjMeta) {
+        commitFiles.unshift({
+          path: `projects/${projId}/_project.json`,
+          content:
+            JSON.stringify(
+              {
+                id: projObj.id,
+                name: projObj.name,
+                repo: projObj.repo,
+                protected: projObj.protected,
+                defaultModel: projObj.defaultModel,
+                notes: projObj.notes,
+              },
+              null,
+              2
+            ) + '\n',
+        });
+      }
       await commitMultipleFiles({
         owner: cfg.owner,
         repo: cfg.repo,
         branch: cfg.branch,
-        files: [
-          { path: targetPath, content },
-          { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
-        ],
+        files: commitFiles,
         message: `Promote ${artifact.name} to ${projId} project materials`,
         token: cfg.token,
       });
@@ -5920,8 +6009,10 @@ function openAddMaterialOrSkillModal(kind, projectId = '') {
       if (!fname.toLowerCase().endsWith('.md')) fname += '.md';
       const projId = projectId || '_general';
       const path = `projects/${projId}/_materials/${fname}`;
-      let projObj = (state.aiRepo.projects || []).find((p) => String(p.id || '').toLowerCase() === projId.toLowerCase());
+      let projObj = (state.aiRepo.projects || []).find((p) => doesProjectMatch(p.id, projId, p.repo));
+      let createdProjMeta = false;
       if (!projObj) {
+        createdProjMeta = true;
         projObj = {
           id: projId,
           name: projId,
@@ -5942,14 +6033,33 @@ function openAddMaterialOrSkillModal(kind, projectId = '') {
       state.aiRepo.loadedFiles[path] = rawContent + '\n';
       if (cfg.token) {
         try {
+          const commitFiles = [
+            { path, content: rawContent + '\n' },
+            { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
+          ];
+          if (createdProjMeta) {
+            commitFiles.unshift({
+              path: `projects/${projId}/_project.json`,
+              content:
+                JSON.stringify(
+                  {
+                    id: projObj.id,
+                    name: projObj.name,
+                    repo: projObj.repo,
+                    protected: projObj.protected,
+                    defaultModel: projObj.defaultModel,
+                    notes: projObj.notes,
+                  },
+                  null,
+                  2
+                ) + '\n',
+            });
+          }
           await commitMultipleFiles({
             owner: cfg.owner,
             repo: cfg.repo,
             branch: cfg.branch,
-            files: [
-              { path, content: rawContent + '\n' },
-              { path: 'index.json', content: JSON.stringify(buildAiRepoIndexPayload(), null, 2) + '\n' },
-            ],
+            files: commitFiles,
             message: `Add project material ${fname} to ${projId}`,
             token: cfg.token,
           });
@@ -6609,6 +6719,7 @@ async function sendLiveAiConversationMessage(conv, overrideText = null) {
           {
             id: `turn_${loaded.turns.length + 1}`,
             role: 'assistant',
+            source: 'web',
             timestamp: new Date().toISOString(),
             model: selectedModel,
             text: comp.streamText.trim() + '\n\n_(Stopped)_',
