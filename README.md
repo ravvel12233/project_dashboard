@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **Archived on 2027-01-01.** Work tasks moved to TapDeck ("Work Spaces"); global rules and skills moved to [ravvel12233/agent-config](https://github.com/ravvel12233/agent-config). This repo is read-only.
+
 # Project Dashboard — Work Hub
 
 100% GitHub-powered, zero-dependency personal work dashboard (Circle Home layout × Homepage dark frosted-glass aesthetic) built for **Desktop + Mobile PWA**.
