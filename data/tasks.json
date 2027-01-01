@@ -1,7 +1,24 @@
 {
   "schemaVersion": 1,
-  "updatedAt": 1798318282230,
+  "updatedAt": 1798818333067,
   "items": [
+    {
+      "id": "rem_20270101_zoue",
+      "kind": "task",
+      "title": "Iphone auto-reload side-loadly",
+      "notes": "Switch to SideStore + Apple Shortcuts (Free, No PC Needed)\nIf you don't want to rely on a computer every week, SideStore lets you refresh apps directly on your iPhone using a local VPN after a one-time computer setup. \n• You can pair it with a daily Apple Shortcuts automation (for example, triggering at night while on Wi-Fi or when plugged in) to connect the VPN and run SideStore's \"Refresh All Apps\" action automatically.",
+      "projectId": "",
+      "tags": [],
+      "status": "todo",
+      "priority": "medium",
+      "dateKey": null,
+      "dueHour": null,
+      "done": false,
+      "onHold": false,
+      "url": "",
+      "createdAt": 1798818333062,
+      "updatedAt": 1798818333062
+    },
     {
       "id": "rem_20261226_06",
       "kind": "task",
